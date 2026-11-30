@@ -16,8 +16,31 @@ import { safe, writeAtomic } from './store.js';
 //
 // The host enforces all of it. The model is never asked to notice its own
 // limits; it is only asked to write the note.
+//
+// Two things end a chain of resumes and hand the task back to the owner: the
+// limit on resumes in a row, and a stall. A stall is several notes in a row
+// whose first next step is the same unsolved problem (judged by Jev, see
+// sameProblem in jev.ts). Without it a task stuck on one bug runs every
+// resume it is allowed, each a full run, before anyone is told.
 
 export type StopReason = 'steps' | 'tokens' | 'items';
+
+/** What ended a chain of automatic resumes. */
+export type StopCause = 'resumes' | 'stalled';
+
+/** How much of a next step is compared and shown. */
+const STEP_CHARS = 400;
+
+/**
+ * The first step under the note's "Next" heading: what the next run will start
+ * on. Empty when the note has no such heading, which turns stall detection off
+ * for that note.
+ */
+export function nextStep(note: string): string {
+  const section = /^(?:\*\*|#+ )?Next\b[^\n]*\n([\s\S]*?)(?=^(?:\*\*|#+ )?(?:Task|Done|State|Open)\b|$(?![\s\S]))/m.exec(note)?.[1] ?? '';
+  const item = /^\s*(?:\d+[.)]|[-*])\s*(.+)/m.exec(section)?.[1] ?? section.trim();
+  return item.slice(0, STEP_CHARS);
+}
 
 /** The part of an SDK step the budget reads. */
 interface Step {
@@ -96,8 +119,12 @@ export interface Pending {
   target: ReplyTarget;
   /** Which automatic resume in a row this one is, from 1. */
   resume: number;
-  /** True when the resume limit was reached: nothing is queued, a person has to continue it. */
+  /** True when the chain was stopped: nothing is queued, a person has to continue it. */
   capped: boolean;
+  /** Why it was stopped, when it was: the resume limit, or a stall. */
+  stopped?: StopCause;
+  /** Notes in a row, ending with this one, that carried on the same unsolved problem as the note before. */
+  stalled: number;
   reason: StopReason;
   text: string;
   at: string;
@@ -105,7 +132,13 @@ export interface Pending {
 
 /** Input of the turn that resumes a task from its note. */
 export function frameResume(pending: Pending, maxResumes: number, owner: string): string {
-  return `[Automatic resume ${pending.resume} of ${maxResumes}. You ran out of room on a task and wrote the handoff note below; your earlier conversation was cleared. Continue the task from the note. ${owner} has not been told about this and has not sent a new message. When the task is finished, reply with the result for ${owner}: that reply is the only part of this they will see.]\n\n${pending.text}`;
+  return `[Automatic resume ${pending.resume} of ${maxResumes}. You ran out of room on a task and wrote the handoff note below; your earlier conversation was cleared. Continue the task from the note. ${owner} has not been told about this and has not sent a new message. When the task is finished, reply with the result for ${owner}: that reply is the only part of this they will see.${stuckWarning(pending, owner)}]\n\n${pending.text}`;
+}
+
+/** Added to a resume whose note starts on the problem the note before it started on. */
+function stuckWarning(pending: Pending, owner: string): string {
+  if (!pending.stalled) return '';
+  return ` Your last run ended on the same unsolved problem it began with. If the first step below is that problem again, do not attack it another way: reply to ${owner} now with what you tried, what each attempt printed, and what you think is wrong.`;
 }
 
 /** Put in front of a person's message that arrives while a handoff is waiting. */
@@ -118,6 +151,9 @@ export function frameInterrupted(pending: Pending): string {
 
 /** What the owner is told when the resume limit stops a task. */
 export function frameCapped(pending: Pending, maxResumes: number): string {
+  if (pending.stopped === 'stalled') {
+    return `I stopped this task: ${pending.stalled + 1} runs in a row ended on the same unsolved problem, so more of the same was not going to finish it. Where it stands:\n\n${pending.text}\n\nTell me to continue, or tell me what to try instead.`;
+  }
   return `I stopped this task after ${maxResumes} automatic resumes without finishing it. Where it stands:\n\n${pending.text}\n\nTell me to continue and I will pick it up from here.`;
 }
 
@@ -140,14 +176,22 @@ export class Handoffs {
     return this.cfg.maxResumes > 0;
   }
 
-  /** Record a new note. `resumesSoFar` is how many automatic resumes in a row led here. */
-  save(target: ReplyTarget, text: string, reason: StopReason, resumesSoFar: number, at = new Date()): Pending {
+  /**
+   * Record a new note. `resumesSoFar` is how many automatic resumes in a row
+   * led here; `stalled` is how many notes in a row, this one included, carried
+   * on the same unsolved problem as the one before.
+   */
+  save(target: ReplyTarget, text: string, reason: StopReason, resumesSoFar: number, at = new Date(), stalled = 0): Pending {
     const resume = resumesSoFar + 1;
+    const stopped: StopCause | undefined =
+      this.cfg.stallNotes > 0 && stalled >= this.cfg.stallNotes ? 'stalled' : resume > this.cfg.maxResumes ? 'resumes' : undefined;
     const pending: Pending = {
       id: `h-${randomUUID().slice(0, 8)}`,
       target,
       resume,
-      capped: resume > this.cfg.maxResumes,
+      capped: stopped !== undefined,
+      ...(stopped ? { stopped } : {}),
+      stalled,
       reason,
       text,
       at: at.toISOString(),
@@ -172,7 +216,7 @@ export class Handoffs {
   /** A person spoke: the count of resumes in a row starts again. */
   restart(conversationId: string): void {
     const pending = this.pending(conversationId);
-    if (pending && !pending.capped && pending.resume !== 1) this.write({ ...pending, resume: 1 });
+    if (pending && !pending.capped && (pending.resume !== 1 || pending.stalled)) this.write({ ...pending, resume: 1, stalled: 0 });
   }
 
   clear(conversationId: string): void {

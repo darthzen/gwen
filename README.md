@@ -154,9 +154,11 @@ Nothing is posted to the chat for a handoff or a resume. The reply that ends the
 
 `GWEN_MAX_RESUMES` (default 10) caps automatic resumes in a row. At the cap Gwen posts where the task stands and waits; the next message from a person gets the note and starts the count again. `GWEN_MAX_RESUMES=0` turns the whole feature off and a run that hits its step limit ends with a final answer, as before 0.9.0.
 
+A chain of resumes also stops early on a stall. At each handoff the first step under the note's `Next` heading is compared with the first step of the note before it (Jev, through the same Decisions API as routing). `GWEN_STALL_NOTES` (default 2) is how many notes in a row may carry on the same unsolved problem; at that count Gwen posts where the task stands and waits, as at the cap, and says it stopped for a stall. One such note in a row puts a warning in the next resume telling her to report instead of trying another variation. A Jev failure counts as progress. `GWEN_STALL_NOTES=0` turns it off. The measure came from a run on 2026-11-30 that spent ten resumes, about 350 rounds, on one shell bug; with this rule it stops after the third.
+
 A message from a person while a resume is queued runs first, with the note in front of it, and the resume runs after it. That turn alone has a `cancel_resume` tool, for a message that stops or changes the task. A queued resume survives a restart: it is re-queued from `handoffs/<conversation>.pending.json` at boot.
 
-Turn log fields: `handoff`, `handoffReason` (`steps`, `tokens`, `items`), `nextResume`, `capped` on the turn that handed off; `kind: "resume"` on the turn that carried on.
+Turn log fields: `handoff`, `handoffReason` (`steps`, `tokens`, `items`), `nextResume`, `capped`, `stopped` (`resumes`, `stalled`), `sameProblem` (Jev's probability), `stalled` on the turn that handed off; `kind: "resume"` on the turn that carried on.
 
 ## Scheduling
 

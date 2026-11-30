@@ -3,8 +3,8 @@ import type { ChatAdapter, Incoming, ReplyTarget } from './adapters/types.js';
 import type { Config } from './config.js';
 import { RecentLines, frameJobResult, frameMessage } from './frame.js';
 import { formatNow } from './transcript.js';
-import { Budget, Handoffs, frameCapped, frameInterrupted, frameResume, handoffDirective, stamp, type Pending } from './handoff.js';
-import { routeMessage } from './jev.js';
+import { Budget, Handoffs, frameCapped, frameInterrupted, frameResume, handoffDirective, nextStep, stamp, type Pending } from './handoff.js';
+import { SAME_PROBLEM, routeMessage, sameProblem } from './jev.js';
 import { log, errText } from './log.js';
 import { McpHub } from './mcp.js';
 import { Hindsight } from './memory.js';
@@ -74,7 +74,7 @@ export class Gwen {
   private schedule: Scheduler;
   private handoffs: Handoffs;
   /** Automatic resumes in a row, per conversation. A message from a person starts it again. */
-  private chain = new Map<string, number>();
+  private chain = new Map<string, { resume: number; step: string; stalled: number }>();
 
   constructor(private cfg: Config) {
     this.client = createClient(cfg.openrouterKey, cfg.front);
@@ -215,7 +215,7 @@ export class Gwen {
       const current = this.handoffs.pending(conversationId);
       if (current?.id !== pending.id) return;
       this.handoffs.clear(conversationId);
-      this.chain.set(conversationId, current.resume);
+      this.chain.set(conversationId, { resume: current.resume, step: nextStep(current.text), stalled: current.stalled ?? 0 });
       const input = frameResume(current, this.cfg.handoff.maxResumes, this.cfg.ownerName);
       await this.respond(current.target, input, new Date(), [], { kind: 'resume', handoff: current.id, resume: current.resume });
     });
@@ -228,7 +228,9 @@ export class Gwen {
   private async handOff(target: ReplyTarget, note: string, budget: Budget, record: TurnRecord, send: (text: string) => Promise<void>): Promise<void> {
     const { conversationId } = target;
     const at = new Date();
-    const pending = this.handoffs.save(target, note, budget.reason!, this.chain.get(conversationId) ?? 0, at);
+    const before = this.chain.get(conversationId);
+    const stalled = await this.stalled(before, note, record);
+    const pending = this.handoffs.save(target, note, budget.reason!, before?.resume ?? 0, at, stalled);
     const archived = this.store.retire(conversationId, `handoff-${stamp(at)}`);
     Object.assign(record, {
       handoff: pending.id,
@@ -236,6 +238,7 @@ export class Gwen {
       handoffChars: note.length,
       nextResume: pending.resume,
       capped: pending.capped || undefined,
+      stopped: pending.stopped,
       archived,
     });
     if (pending.capped) {
@@ -244,6 +247,20 @@ export class Gwen {
     } else {
       this.queueResume(pending);
     }
+  }
+
+  /**
+   * How many notes in a row, this one included, carry on the same unsolved
+   * problem as the note before. 0 for the first note of a chain, for a note
+   * with no next step, and whenever the step moved on.
+   */
+  private async stalled(before: { step: string; stalled: number } | undefined, note: string, record: TurnRecord): Promise<number> {
+    const step = nextStep(note);
+    if (this.cfg.handoff.stallNotes <= 0 || !before?.step || !step) return 0;
+    const progress = await sameProblem(this.cfg.jev, this.cfg.openrouterKey, before.step, step);
+    const stalled = progress.same >= SAME_PROBLEM ? before.stalled + 1 : 0;
+    Object.assign(record, { sameProblem: progress.same, stalled, stallMs: progress.ms, stallError: progress.error });
+    return stalled;
   }
 
   /**
