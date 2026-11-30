@@ -38,6 +38,22 @@ export interface ModelConfig {
   apiKey: string;
   /** Sampling temperature. Unset leaves it to the model, preset or server. */
   temperature?: number;
+  /** The longest one model request may take from being sent to its last byte. */
+  requestTimeoutMs: number;
+  /**
+   * The longest a self-hosted server may send nothing: before the first byte,
+   * which is where it processes the prompt, and between any two bytes after
+   * it. 0 is off, and only `requestTimeoutMs` applies. Unused on OpenRouter.
+   */
+  idleTimeoutMs: number;
+}
+
+/** What one conversation may keep between turns. See compact in src/store.ts. */
+export interface HistoryConfig {
+  /** Size of the stored conversation, in characters of its JSON. 0 is off. */
+  maxChars: number;
+  /** Size of one stored tool result. A longer one is cut to its start and end. 0 is off. */
+  maxResultChars: number;
 }
 
 /** Automatic handoff, clear and resume of a front-model task that outgrows one run. See src/handoff.ts. */
@@ -112,6 +128,7 @@ export interface TelegramConfig {
 export interface Config {
   openrouterKey: string;
   front: ModelConfig;
+  history: HistoryConfig;
   handoff: HandoffConfig;
   research: ResearchConfig;
   jev: JevConfig;
@@ -152,6 +169,13 @@ function number(name: string, fallback: number): number {
 function positive(name: string, fallback: number): number {
   const value = number(name, fallback);
   if (value <= 0) throw new Error(`${name} must be greater than 0, got ${value}`);
+  return value;
+}
+
+/** 0, which turns the setting off, or a number of at least `min`. */
+function offOrAtLeast(name: string, fallback: number, min: number): number {
+  const value = number(name, fallback);
+  if (value !== 0 && value < min) throw new Error(`${name} must be 0 (off) or at least ${min}, got ${value}`);
   return value;
 }
 
@@ -204,6 +228,12 @@ export function loadConfig(): Config {
       baseUrl: text('GWEN_FRONT_BASE_URL', ''),
       apiKey: text('GWEN_FRONT_API_KEY', ''),
       temperature: optionalNumber('GWEN_FRONT_TEMPERATURE'),
+      requestTimeoutMs: positive('GWEN_FRONT_TIMEOUT_MS', 90_000),
+      idleTimeoutMs: offOrAtLeast('GWEN_FRONT_IDLE_TIMEOUT_MS', 0, 1),
+    },
+    history: {
+      maxChars: offOrAtLeast('GWEN_HISTORY_MAX_CHARS', 120_000, 10_000),
+      maxResultChars: offOrAtLeast('GWEN_HISTORY_MAX_RESULT_CHARS', 20_000, 1_000),
     },
     handoff: {
       maxResumes: number('GWEN_MAX_RESUMES', 10),
@@ -218,6 +248,8 @@ export function loadConfig(): Config {
       baseUrl: text('GWEN_RESEARCH_BASE_URL', ''),
       apiKey: text('GWEN_RESEARCH_API_KEY', ''),
       temperature: optionalNumber('GWEN_RESEARCH_TEMPERATURE'),
+      requestTimeoutMs: positive('GWEN_RESEARCH_REQUEST_TIMEOUT_MS', 90_000),
+      idleTimeoutMs: offOrAtLeast('GWEN_RESEARCH_IDLE_TIMEOUT_MS', 0, 1),
       timeoutMs: number('GWEN_RESEARCH_TIMEOUT_MS', 10 * 60_000),
       maxCostUsd: number('GWEN_RESEARCH_MAX_COST_USD', 0.75),
     },

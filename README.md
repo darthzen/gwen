@@ -114,6 +114,46 @@ time of the message they answered.
 grep -i 'word' data/transcript/*.jsonl | jq -r '[.t, .adapter, .speaker, .text] | @tsv'
 ```
 
+## What a conversation keeps between turns
+
+The model is shown its conversation's stored state at the start of every turn,
+and all of it is prompt. Three limits are applied each time the state is read
+(`compact` in `src/store.ts`):
+
+| Limit | Setting | Default |
+|---|---|---|
+| One stored tool result, in characters | `GWEN_HISTORY_MAX_RESULT_CHARS` | 20000 (0 is off) |
+| The stored conversation, in characters of its JSON | `GWEN_HISTORY_MAX_CHARS` | 120000 (0 is off) |
+| The stored conversation, in items | fixed | 80 |
+
+A tool returns its result in full to the run that called it, and the run keeps
+it in full until it ends: a skill still loads whole. In the stored state a
+result over the first limit is cut to its start and its end, with a line
+between them that says how much was dropped and how to get it back (`Call
+load_skill again to read the skill in full.`). This applies to every tool;
+the limits the tools apply themselves when they return (12,000 characters for
+`skill_tool`, 8,000 per stream for `sandbox_run`, 12,000 for a fetched page)
+are unchanged. `load_skill` and `recall_memory` apply none.
+
+History over the other two limits is dropped from the start, always up to a
+user message, so a tool call is never separated from its result and the newest
+user message is never dropped. When the newest user message and what followed
+it are over the size limit alone, the tool results after it are replaced by a
+one-line marker, oldest first, until it fits. Tool-call arguments and text are
+never shortened, so a single turn made of very long tool calls can still be
+over; nothing else can.
+
+The default of 120,000 characters is about 34,000 tokens at the 3.5 characters
+per token measured on real state. On a self-hosted model reading 440 tokens a
+second that is 80 s to process from cold, and it leaves most of the context
+to the run. The conversation that prompted this held 448,776 characters,
+202,862 of them one `load_skill` result, and took about 290 s.
+
+Turn log fields: `historyItems` and `historyChars` (what the run was handed),
+and when they happened `historyDropped` (items dropped from the start),
+`historyClipped` (results cut), `historyEmptied` (results replaced by the
+marker). Handoff notes are not part of this and are never shortened.
+
 ## Where the models run
 
 Every model goes to OpenRouter unless told otherwise. The front model, the
@@ -142,6 +182,40 @@ decides. A model named any other way defaults to `none` (front) or `low`
 
 `src/local.ts` is the whole of the difference: llama-server's Responses API
 omits fields the Agent SDK requires, and that file fills them in.
+
+### How long a model request may take
+
+| Limit | Setting | Default |
+|---|---|---|
+| One request, from sending it to the last byte of the reply | `GWEN_FRONT_TIMEOUT_MS` | 90000 |
+| Self-hosted only: the server sends nothing for this long | `GWEN_FRONT_IDLE_TIMEOUT_MS` | 0 (off) |
+
+`GWEN_RESEARCH_REQUEST_TIMEOUT_MS` and `GWEN_RESEARCH_IDLE_TIMEOUT_MS` are the
+same two for the research worker (`GWEN_RESEARCH_TIMEOUT_MS` is the limit on a
+whole research job). Requests are streamed, and the first limit covers the
+whole stream: a reply that is still arriving when it runs out is ended. So it
+has to cover the longest prompt processed from cold plus the longest reply,
+`GWEN_FRONT_MAX_OUTPUT_TOKENS` at the model's speed. The default suits
+OpenRouter and is too short for a slow model: 8192 tokens at 65 a second is
+126 s.
+
+The idle limit is what catches a server that has stopped, without ending a
+long reply that is healthy. It runs from the moment the request is sent and
+starts again at every chunk received. llama-server sends nothing while it
+processes the prompt, so the idle limit must cover that too: prompt tokens
+divided by the server's prompt speed, doubled if two requests may share the
+GPUs. It applies only to a model with a `*_BASE_URL`; OpenRouter gets the
+request limit alone.
+
+These are the limits that apply. Node's `fetch` has two of its own, 300 s to
+the response headers and 300 s between chunks, and for a self-hosted server
+they are turned off so that a higher setting here is honoured. Requests to
+OpenRouter keep them. A request that fails on either limit, on a dropped
+connection or with a 5xx is retried by the SDK only within 60 s of its first
+attempt, so with limits of a minute or more a timed-out request is made once.
+The error names the limit: `RequestTimeoutError: Request timed out (the model
+server sent nothing for 600000 ms)` for the idle limit, `(The operation was
+aborted due to timeout)` for the request limit.
 
 ## Long tasks: handoff, clear, resume
 
@@ -182,7 +256,19 @@ A note that is still a copy after the second request says nothing about the work
 
 A message from a person while a resume is queued runs first, with the note in front of it, and the resume runs after it. That turn alone has a `cancel_resume` tool, for a message that stops or changes the task. A queued resume survives a restart: it is re-queued from `handoffs/<conversation>.pending.json` at boot.
 
-Turn log fields on the turn that handed off: `handoff`, `handoffReason` (`steps`, `tokens`, `items`), `nextResume`, `capped`, `stopped` (`resumes`, `stalled`); for the stall check `workMoved` (whether the work state changed; absent with no machine), `sameProblem` (Jev's probability; absent when a commit already settled it), `stalled`, `stallMs`, `stallError`; for a copied note `noteRetried` (the note was asked for again), `noteCopied` (the note that was kept is still a copy), `noteRetryMs`, `noteRetryError`. `kind: "resume"` is on the turn that carried on.
+### A run that ends on a model error
+
+A model request can fail for good: a timeout, or a server that is still down after the SDK's minute of retries. Before 0.9.4 that ended the turn with an error reply and the task was lost. Now, when the failed run had already run at least one tool, it ends the way a limit ends it:
+
+1. The model is asked once, with tools off, for a handoff note, on the conversation as the failed run left it (every finished tool round is saved as it happens). The request says the last step was lost and was not run.
+2. If that request fails too, or comes back empty, the host writes the note from what it can see: what the run was given (or the note it started from, whole) and the tool calls it made, oldest first, at most the last 30 with arguments cut to 300 characters. Its `Next` is to check what those calls left behind before repeating any.
+3. The note is saved, the conversation cleared and a resume queued, exactly as above, with reason `error`.
+
+This is the only retry: one note request per failed run, never the failed request itself, which would repeat a reply that was too long for the limit. Nothing is posted to the chat unless the chain stops.
+
+What bounds it: an error handoff is a resume like any other, so `GWEN_MAX_RESUMES` caps a chain of them and the stall check applies (two error handoffs in a row with no new commit and the same next step stop the chain). A run that fails before any tool has run is not handed off, because nothing was done and a resume would fail the same way; it gets the error reply as before. When that run was itself an automatic resume, its note is put back as a stopped handoff and the error reply ends with `The task is saved: tell me to continue and I will pick it up from its last note.` So a server that stays down costs one note request and one failed resume, then waits for a person, with the task kept. With handoff off (`GWEN_MAX_RESUMES=0`) none of this applies.
+
+Turn log fields on the turn that handed off: `handoff`, `handoffReason` (`steps`, `tokens`, `items`, `error`), `nextResume`, `capped`, `stopped` (`resumes`, `stalled`); on a turn that ended on a model error `error`, `toolCallsBeforeError`, and when it was handed off `errorNote` (`model` or `host`: who wrote the note), `errorNoteMs`, `errorNoteError` (why the model's note request failed), `errorHandoffError` (the handoff itself failed and the error reply was sent instead), or `parked` (the id of the note kept from a resume that failed before it did anything; its stored `stopped` is `error`); for the stall check `workMoved` (whether the work state changed; absent with no machine), `sameProblem` (Jev's probability; absent when a commit already settled it), `stalled`, `stallMs`, `stallError`; for a copied note `noteRetried` (the note was asked for again), `noteCopied` (the note that was kept is still a copy), `noteRetryMs`, `noteRetryError`. `kind: "resume"` is on the turn that carried on.
 
 ## Scheduling
 

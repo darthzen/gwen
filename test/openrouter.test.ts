@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { modelFields } from '../src/openrouter.js';
 
-const base = { maxSteps: 8, baseUrl: '', apiKey: '' };
+const base = { maxSteps: 8, baseUrl: '', apiKey: '', requestTimeoutMs: 90_000, idleTimeoutMs: 0 };
 
 test('a model with no effort configured sends no reasoning field', () => {
   const fields = modelFields({ ...base, model: '@preset/gwen-front' });

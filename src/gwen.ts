@@ -3,7 +3,7 @@ import type { ChatAdapter, Incoming, ReplyTarget } from './adapters/types.js';
 import type { Config } from './config.js';
 import { RecentLines, frameJobResult, frameMessage } from './frame.js';
 import { formatNow } from './transcript.js';
-import { Budget, Handoffs, countStall, frameCapped, frameInterrupted, frameResume, handoffDirective, nextStep, settleNote, stamp, type Checkpoint, type Pending } from './handoff.js';
+import { Budget, Handoffs, callsMade, copied, countStall, frameCapped, frameInterrupted, frameResume, handoffDirective, hostNote, nextStep, settleNote, stamp, type Checkpoint, type MadeCall, type Pending, type StopReason } from './handoff.js';
 import { SAME_PROBLEM, routeMessage, sameProblem } from './jev.js';
 import { log, errText } from './log.js';
 import { McpHub } from './mcp.js';
@@ -42,9 +42,13 @@ import { handoffTools } from './tools/handoff.js';
 // A run that hits a limit while still calling tools ends in a handoff note
 // instead of a reply; the conversation is cleared and one more turn is queued
 // to carry the task on from the note. A note that only repeats the note the
-// run started from is asked for once more. See handoff.ts.
+// run started from is asked for once more. A run that dies on a failed model
+// request after tools have run is handed off the same way. See handoff.ts.
 
 const ERROR_CHARS = 200;
+
+/** Added to the error reply when the task a failed resume was carrying is kept. */
+const PARKED = ' The task is saved: tell me to continue and I will pick it up from its last note.';
 
 // This model is known to return empty turns now and then. Silence is the one
 // outcome the user cannot interpret.
@@ -81,7 +85,7 @@ export class Gwen {
 
   constructor(private cfg: Config) {
     this.client = createClient(cfg.openrouterKey, cfg.front);
-    this.store = new Store(cfg.dataDir);
+    this.store = new Store(cfg.dataDir, cfg.history);
     this.transcript = new Transcript(cfg.dataDir);
     this.handoffs = new Handoffs(cfg.dataDir, cfg.handoff);
     const backfilled = this.transcript.backfill(this.store.rawConversations());
@@ -221,7 +225,7 @@ export class Gwen {
       this.handoffs.clear(conversationId);
       this.chain.set(conversationId, { resume: current.resume, step: nextStep(current.text), stalled: current.stalled ?? 0, work: current.work });
       const input = frameResume(current, this.cfg.handoff.maxResumes, this.cfg.ownerName);
-      await this.respond(current.target, input, new Date(), [], current.text, { kind: 'resume', handoff: current.id, resume: current.resume });
+      await this.respond(current.target, input, new Date(), [], current.text, { kind: 'resume', handoff: current.id, resume: current.resume }, current);
     });
   }
 
@@ -234,7 +238,7 @@ export class Gwen {
     target: ReplyTarget,
     note: string,
     copied: boolean,
-    budget: Budget,
+    reason: StopReason,
     record: TurnRecord,
     send: (text: string) => Promise<void>,
   ): Promise<void> {
@@ -257,7 +261,7 @@ export class Gwen {
         })
       : { stalled: 0, fields: {} };
     Object.assign(record, fields);
-    const pending = this.handoffs.save(target, note, budget.reason!, before?.resume ?? 0, at, stalled, work);
+    const pending = this.handoffs.save(target, note, reason, before?.resume ?? 0, at, stalled, work);
     const archived = this.store.retire(conversationId, `handoff-${stamp(at)}`);
     Object.assign(record, {
       handoff: pending.id,
@@ -281,7 +285,8 @@ export class Gwen {
    * is reported to the user and logged. Returns whether the turn was dealt
    * with: a message was posted, or the task was handed off to a resume turn.
    * `asOf` is when the turn began: search_history sees nothing later. `from`
-   * is the handoff note the input carries, when the turn starts from one.
+   * is the handoff note the input carries, when the turn starts from one, and
+   * `resuming` is that note's record when the turn is its automatic resume.
    */
   private async respond(
     target: ReplyTarget,
@@ -290,6 +295,7 @@ export class Gwen {
     extraTools: ReturnType<typeof handoffTools> | readonly [],
     from: string | undefined,
     record: TurnRecord,
+    resuming?: Pending,
   ): Promise<boolean> {
     const started = Date.now();
     record.conversationId = target.conversationId;
@@ -304,6 +310,52 @@ export class Gwen {
     };
     const stopTyping = adapter.typing(target.conversationId, target.replyRef);
     let sent = false;
+    // Set once a handoff has begun, so a failure inside it is not handed off again.
+    let handingOff = false;
+    // What this run has added to the conversation, as the SDK last saved it.
+    // The SDK's first save is made before the run's input is added, so its
+    // length is where this run starts.
+    let base: number | undefined;
+    let added: unknown[] = [];
+    const stored = this.store.state(target.conversationId, (compaction) => {
+      // The first read is the one the run is built on; later ones are the SDK polling.
+      if (record.historyItems !== undefined) return;
+      Object.assign(record, {
+        historyItems: compaction.items,
+        historyChars: compaction.chars,
+        historyDropped: compaction.dropped || undefined,
+        historyClipped: compaction.clipped || undefined,
+        historyEmptied: compaction.emptied || undefined,
+      });
+    });
+    const state: typeof stored = {
+      load: stored.load,
+      save: async (s) => {
+        const messages = Array.isArray(s.messages) ? (s.messages as unknown[]) : [];
+        base ??= messages.length;
+        added = messages.slice(base);
+        await stored.save(s);
+      },
+    };
+    const request = {
+      ...modelFields(this.cfg.front, 'throughput'),
+      instructions: this.instructions,
+      tools: [...this.tools(target, asOf), ...extraTools],
+      state,
+      maxOutputTokens: this.cfg.front.maxOutputTokens,
+      sessionId: target.conversationId.slice(0, 256),
+    };
+    // One more request on the same conversation, made the way the SDK makes
+    // the final one of a run that hit a limit: the tools stay in the request
+    // and may not be called.
+    const ask = async (directive: string): Promise<string> => {
+      const again = callModel(this.client, { ...request, input: directive, toolChoice: 'none', stopWhen: maxSteps(1), allowFinalResponse: false });
+      return (await finish(again)).text;
+    };
+    const post = async (message: string): Promise<void> => {
+      await send(message);
+      this.recent.add(target.conversationId, 'Gwen', message);
+    };
     const budget = this.handoffs.enabled
       ? new Budget({
           maxSteps: this.cfg.front.maxSteps,
@@ -312,14 +364,6 @@ export class Gwen {
         })
       : undefined;
     try {
-      const request = {
-        ...modelFields(this.cfg.front, 'throughput'),
-        instructions: this.instructions,
-        tools: [...this.tools(target, asOf), ...extraTools],
-        state: this.store.state(target.conversationId),
-        maxOutputTokens: this.cfg.front.maxOutputTokens,
-        sessionId: target.conversationId.slice(0, 256),
-      };
       const run = callModel(this.client, {
         ...request,
         input,
@@ -331,14 +375,8 @@ export class Gwen {
       Object.assign(record, usage, { modelMs: Date.now() - started, emptyReply: !text || undefined });
 
       if (budget?.handedOff(usage.rounds) && text) {
-        // One more request on the same conversation, made the way the SDK
-        // makes the final one: the tools stay in the request and may not be
-        // called.
         const retryStarted = Date.now();
-        const settled = await settleNote(from, text, async (directive) => {
-          const again = callModel(this.client, { ...request, input: directive, toolChoice: 'none', stopWhen: maxSteps(1), allowFinalResponse: false });
-          return (await finish(again)).text;
-        });
+        const settled = await settleNote(from, text, ask);
         if (settled.retried) {
           Object.assign(record, {
             noteRetried: true,
@@ -347,10 +385,8 @@ export class Gwen {
             noteRetryError: settled.error,
           });
         }
-        await this.handOff(target, settled.note, settled.copied, budget, record, async (message) => {
-          await send(message);
-          this.recent.add(target.conversationId, 'Gwen', message);
-        });
+        handingOff = true;
+        await this.handOff(target, settled.note, settled.copied, budget.reason!, record, post);
         return (sent = true);
       }
 
@@ -361,8 +397,27 @@ export class Gwen {
       record.replyChars = reply.length;
     } catch (e) {
       record.error = errText(e);
+      const calls = callsMade(added, input);
+      record.toolCallsBeforeError = calls.length;
+      if (!sent && !handingOff && this.handoffs.enabled && calls.length > 0) {
+        // Tools have run: the task is worth carrying on. See handoff.ts.
+        sent = await this.handOffError(target, ask, input, from, calls, record, post).then(
+          () => true,
+          (handoffError) => {
+            record.errorHandoffError = errText(handoffError);
+            return false;
+          },
+        );
+      }
+      let kept = '';
+      if (!sent && !handingOff && resuming && calls.length === 0) {
+        // A resume that failed before it did anything: keep its note for the owner.
+        record.parked = this.handoffs.park(resuming).id;
+        this.chain.delete(target.conversationId);
+        kept = PARKED;
+      }
       if (!sent) {
-        sent = await send(`I hit an error and could not finish that: ${errText(e).slice(0, ERROR_CHARS)}`).then(
+        sent = await send(`I hit an error and could not finish that: ${errText(e).slice(0, ERROR_CHARS)}${kept}`).then(
           () => true,
           (sendError) => {
             record.sendError = errText(sendError);
@@ -376,6 +431,33 @@ export class Gwen {
       (record.error ? log.error : log.info)('turn', record);
     }
     return sent;
+  }
+
+  /**
+   * A model request failed after this run's tools had run. Ask the model once
+   * for a handoff note; if that fails too, write one from the tool calls the
+   * run made. Then hand off as at a limit, with reason `error`.
+   */
+  private async handOffError(
+    target: ReplyTarget,
+    ask: (directive: string) => Promise<string>,
+    input: string,
+    from: string | undefined,
+    calls: readonly MadeCall[],
+    record: TurnRecord,
+    post: (text: string) => Promise<void>,
+  ): Promise<void> {
+    const started = Date.now();
+    let note = '';
+    try {
+      note = await ask(handoffDirective(this.cfg.ownerName, from !== undefined, true));
+    } catch (e) {
+      record.errorNoteError = errText(e);
+    }
+    const byModel = note !== '';
+    if (!byModel) note = hostNote({ from, input, calls, error: String(record.error), owner: this.cfg.ownerName });
+    Object.assign(record, { errorNote: byModel ? 'model' : 'host', errorNoteMs: Date.now() - started });
+    await this.handOff(target, note, byModel && from !== undefined && copied(from, note), 'error', record, post);
   }
 
   /** Add a line to the permanent transcript: something a person said, or something Gwen sent. */

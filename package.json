@@ -1,6 +1,6 @@
 {
   "name": "gwen",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "description": "Gwen, a concierge agent on the OpenRouter Agent SDK with pluggable chat adapters",
   "type": "module",
   "private": true,
@@ -21,6 +21,7 @@
     "croner": "^11.0.1",
     "nostr-tools": "^2.10.0",
     "ssh2": "1.17.0",
+    "undici": "6.29.1",
     "ws": "^8.18.0",
     "zod": "^4.0.0"
   },
