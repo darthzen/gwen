@@ -33,6 +33,8 @@ function config(dataDir: string, baseUrl: string): Config {
     dataDir,
     skillsDir: '',
     persona: 'You are a test.',
+    personaFile: '',
+    hotReload: false,
     ownerName: 'Owner',
     timeZone: 'UTC',
     adapters: ['cli'],

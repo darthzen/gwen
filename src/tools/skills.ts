@@ -9,6 +9,13 @@ import type { Skill } from '../skills.js';
 // a skill that names MCP servers, the list of their tools. skill_tool calls
 // one of those tools. Offered only when at least one skill exists, and
 // skill_tool only when at least one skill names a server.
+//
+// Skills may share a server. load_skill lists, for each server, the tools on
+// the loaded skill's own `tools=` line (every tool the connection offers when
+// the line has none), so a small skill is a small result. skill_tool is not
+// held to that list: it reaches any tool some skill lists for the server,
+// whether or not that skill was loaded. Every such tool was put there by the
+// owner, and the arguments are checked against the tool's schema either way.
 
 /** Characters of an MCP tool's result handed back to the model: this much of the start and of the end. */
 const RESULT_HEAD_CHARS = 6_000;
@@ -31,28 +38,39 @@ export function skillTools(skills: ReadonlyMap<string, Skill>, hub: McpHub) {
     inputSchema: z.object({ name: z.string().describe('A skill name from your skills list.') }),
     execute: async ({ name }) => {
       const skill = skills.get(name.trim());
-      log.info('load_skill', { skill: name.trim(), found: Boolean(skill) });
-      if (!skill) return { error: `no skill named ${JSON.stringify(name)}; your skills are: ${names.join(', ')}` };
-      if (skill.mcp.length === 0) return { skill: skill.name, procedure: skill.body };
+      // The size is logged so a load that fills the context is visible.
+      const done = <T extends object>(result: T, tools?: number): T => {
+        log.info('load_skill', { skill: name.trim(), found: Boolean(skill), chars: JSON.stringify(result).length, tools });
+        return result;
+      };
+      if (!skill) return done({ error: `no skill named ${JSON.stringify(name)}; your skills are: ${names.join(', ')}` });
+      if (skill.mcp.length === 0) return done({ skill: skill.name, procedure: skill.body });
 
-      const tools: McpToolInfo[] = [];
+      const listed = new Map<string, McpToolInfo[]>();
       const unreachable: { server: string; error: string }[] = [];
       await Promise.all(
         skill.mcp.map(async (ref) => {
           try {
-            tools.push(...(await hub.list(ref.name)));
+            const offered = await hub.list(ref.name);
+            // This skill's own list. The connection may offer more: other skills' tools.
+            listed.set(ref.name, ref.tools.length ? offered.filter((t) => ref.tools.includes(t.tool)) : offered);
           } catch (e) {
             unreachable.push({ server: ref.name, error: errText(e) });
           }
         }),
       );
-      return {
-        skill: skill.name,
-        procedure: skill.body,
-        howToCallTools: 'Call skill_tool with a server and tool from this list and arguments that fit the tool\'s schema.',
-        tools,
-        ...(unreachable.length ? { unreachable } : {}),
-      };
+      // In the order the skill names its servers.
+      const tools = skill.mcp.flatMap((ref) => listed.get(ref.name) ?? []);
+      return done(
+        {
+          skill: skill.name,
+          procedure: skill.body,
+          howToCallTools: 'Call skill_tool with a server and tool from this list and arguments that fit the tool\'s schema.',
+          tools,
+          ...(unreachable.length ? { unreachable } : {}),
+        },
+        tools.length,
+      );
     },
   });
 

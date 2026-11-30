@@ -16,6 +16,7 @@ a background job and its report arrives later as a message of its own.
 | `src/frame.ts` | Every word the model is shown about a turn (pure functions) |
 | `src/tools/` | Tools the model can call: web, memory, history, library, research, sandbox, skills |
 | `src/skills.ts`, `src/mcp.ts` | Skills: procedures and MCP servers she loads only when a job needs them |
+| `src/reload.ts` | Picks up changed skill files and a changed persona file between turns |
 | `src/sandbox.ts` | SSH to Gwen's own Linux machine |
 | `src/research.ts` | Background research jobs |
 | `src/transcript.ts` | The permanent chat record that `search_history` reads |
@@ -63,9 +64,10 @@ The procedure, in markdown.
 
 Only each skill's name and description are added to her instructions, one line
 per skill. She reads the body with `load_skill` in a turn that needs it, so a
-long procedure costs tokens only when it is used. Files are read once at
-start. A file that is not a valid skill is logged (`skill skipped`) and left
-out; the rest still load.
+long procedure costs tokens only when it is used. Files are read at start and
+again whenever they change (see [Hot reload](#hot-reload-of-skills-and-the-persona)).
+A file that is not a valid skill is logged (`skill skipped`) and left out; the
+rest still load.
 
 A skill can name MCP servers with `mcp:` lines (repeatable): a name for the
 server, its streamable-HTTP address, and optionally `bearer=<ENV VAR>` to send
@@ -78,6 +80,30 @@ the schema first. The tool list of a run is fixed when the run starts, which
 is why MCP tools go through this one tool instead of being added one by one.
 A tool result longer than 12,000 characters is cut in the middle.
 
+Several skills may name the same server, with the same name and the same
+address, and they then share one connection:
+
+```markdown
+mcp: workspace http://workspace-mcp.buzz.svc.cluster.local:8000/mcp tools=search_gmail_messages,get_gmail_message_content
+```
+
+```markdown
+mcp: workspace http://workspace-mcp.buzz.svc.cluster.local:8000/mcp tools=list_calendars,get_events
+```
+
+`load_skill` lists, for each server, only the tools on the loaded skill's own
+`tools=` line, so loading a skill with two tools costs two descriptions and
+schemas however many the others list. A skill whose line has no `tools=` lists
+every tool the connection offers. The connection itself offers the union of
+the lists of every skill that names the server, or everything when one of
+them has no `tools=`. `skill_tool` reaches any tool in that union, whether or
+not the skill that lists it was loaded in this conversation: every tool in it
+was put there by the owner, its arguments are checked against its schema
+either way, and a tool outside the union is refused. One server name with two
+different addresses is refused at start; a `bearer=` on any one of the lines
+serves the shared connection. Before 0.9.5 a shared server listed the whole
+union to every skill that named it.
+
 One tool call may take `GWEN_MCP_CALL_TIMEOUT_MS` (default 120000). Past it
 the call fails with `<server>/<tool> timed out after N s` and the server is
 told to cancel it. Set it above the longest call any of her servers makes: a
@@ -88,7 +114,91 @@ by Node's `fetch` whatever this is set to, so a server with calls that long
 has to answer as an event stream and send progress.
 
 Log lines `load_skill` and `skill_tool` record which skill and which tool were
-used and how long a call took, never arguments or results.
+used and how long a call took, never results. `load_skill` carries `chars`,
+the size of what was returned to the model (procedure, tool descriptions and
+schemas, as JSON), and `tools`, how many tools it listed, so an oversized
+skill shows in the log. `skill_tool` carries the first 300 characters of the
+arguments and the size of the result.
+
+## Hot reload of skills and the persona
+
+A changed skill file or persona file takes effect on the next turn. No
+restart, no image build.
+
+At the start of every turn (a message, a research result, a scheduled task,
+an automatic resume, on every adapter and in a `GWEN_ADAPTERS=cli` process
+alike) the skill files and the persona file are read once and compared with
+what was read last: a hash of every skill file's name and text, and the
+persona's text. That is about 40 KB and well under a millisecond's work, and
+there is no watcher and no timer. It compares content because nothing else is
+dependable on a Kubernetes ConfigMap mount, where each file is a symbolic
+link through `..data` and an update re-points `..data` at a new directory:
+the links' own times do not change, and file-change notifications are not
+delivered reliably. A directory edited by hand is detected the same way.
+
+When something changed, the turn that found it runs on the new set: the
+persona, the skill list in her instructions, `load_skill`, `skill_tool` and
+the MCP servers behind it.
+
+| What changed | What happens |
+|---|---|
+| A skill file added, edited or removed | Loaded, replaced or dropped |
+| A skill file that is no longer valid, or cannot be read | That skill stays at its last good version (`skill kept at its last good version`, a warning naming the file). A restart would drop it: only a running process has a last good version. A new file that is not valid is left out (`skill skipped`), as at start |
+| The directory cannot be read, or holds no skill file | The whole previous set is kept (`skills not reloaded: ...`). To take every skill away, unset `GWEN_SKILLS_DIR` and restart |
+| A skill names a new MCP server | Known from that turn; connected the first time it is used, as at start |
+| No skill names a server any more | Its connection is closed |
+| A server's address, `bearer=` or the union of its `tools=` lists changed | Connected again with the new declaration on next use |
+| A server declared as before | Its connection is left alone |
+| Two skills now give one server name two addresses | The whole previous set is kept (`skills not reloaded: their MCP servers cannot be combined`). At start this is fatal, as before |
+| The persona file changed | Loaded |
+| The persona file cannot be read or is empty | The previous persona is kept (`persona not reloaded: ...`) |
+
+A warning is logged once per state of the files, not on every turn. When the
+files are mended, the next turn loads them.
+
+The limits:
+
+- **A run in progress keeps what it began with**: instructions, skill text,
+  tools and servers, to its end, the request for a handoff note included.
+  The Agent SDK fixes a run's tool list when the run starts, and nothing is
+  changed under a tool call that is running. A reload set off by a turn in
+  another conversation does not reach it, and a server it can still call
+  stays connected until it ends.
+- **An automatic resume is a new turn**, so a queued resume of a long task
+  runs on the new skills and persona. The handoff note, the resume count and
+  the stall count are untouched by a reload, and every failure above keeps
+  the previous set, so a chain of resumes cannot lose its instructions half
+  way. Its cleared conversation has no skill text in it, so it loads the
+  skill again and gets the current one.
+- **Environment variables and secrets need a restart.** A `bearer=NAME`
+  variable is read from the process environment. A skill that names one that
+  is not set is loaded all the same, with the warning `skill names an
+  environment variable that is not set` naming the skill and the variable,
+  and calls to that server fail until the variable is set and the process
+  restarted. Every other setting on this page is read once at start too.
+- **A file mounted with `subPath` never updates.** Kubernetes refreshes a
+  ConfigMap volume mounted as a directory, and not a single file mounted
+  out of one with `subPath`. Mount the directory and point
+  `GWEN_PERSONA_FILE` into it.
+- **The ConfigMap has to keep its name.** A kustomize generator that adds a
+  content hash to the name makes every change a new ConfigMap and a new pod;
+  give the generator `options: {disableNameSuffixHash: true}`. The kubelet
+  then refreshes the mount within about a minute of the change (its
+  `syncFrequency`, 60 s by default, plus a short delay to see the change),
+  and the next turn after that loads it.
+- A change costs the model server its cached prompt once, because the
+  instructions are the start of every request.
+
+One line is logged per reload, and none when nothing changed:
+
+```json
+{"level":"info","msg":"reloaded","skillsAdded":["oracle"],"skillsRemoved":[],"skillsChanged":["github"],"mcpAdded":[],"mcpRemoved":[],"mcpChanged":["workspace"],"personaChanged":false,"skills":27,"mcpServers":["github","workspace"]}
+```
+
+The `turn` line of the turn that set it off carries `skillsReloaded: true`
+and/or `personaReloaded: true`. `GWEN_HOT_RELOAD=off` (default `on`; also
+`0`, `false`, `no`) reads the files once at start and never again, as before
+0.9.5.
 
 ## Chat history
 
