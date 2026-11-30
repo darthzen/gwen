@@ -6,13 +6,12 @@ import { formatNow } from './transcript.js';
 import { Budget, Handoffs, callsMade, copied, countStall, frameCapped, frameInterrupted, frameResume, handoffDirective, hostNote, nextStep, settleNote, stamp, type Checkpoint, type MadeCall, type Pending, type StopReason } from './handoff.js';
 import { SAME_PROBLEM, routeMessage, sameProblem } from './jev.js';
 import { log, errText } from './log.js';
-import { McpHub } from './mcp.js';
 import { Hindsight } from './memory.js';
 import { createClient, finish, maxSteps, modelFields } from './openrouter.js';
 import { KeyedQueue } from './queue.js';
 import { Research } from './research.js';
 import { Sandbox } from './sandbox.js';
-import { loadSkills, skillIndex } from './skills.js';
+import { HotReload } from './reload.js';
 import { Store, type Job } from './store.js';
 import { Transcript } from './transcript.js';
 import { historyTools } from './tools/history.js';
@@ -20,7 +19,7 @@ import { libraryTools } from './tools/library.js';
 import { memoryTools } from './tools/memory.js';
 import { researchTools } from './tools/research.js';
 import { sandboxTools } from './tools/sandbox.js';
-import { skillTools } from './tools/skills.js';
+import type { skillTools } from './tools/skills.js';
 import { webTools } from './tools/web.js';
 import { ScheduleStore, Scheduler, type Schedule } from './schedule.js';
 import { scheduleTools } from './tools/schedule.js';
@@ -68,11 +67,8 @@ export class Gwen {
   private sandbox: ReturnType<typeof sandboxTools> | readonly [];
   /** Her machine, for reading its work state at a handoff. Null when no sandbox is configured. */
   private machine: Sandbox | null;
-  /** Empty when there are no skills. */
-  private skills: ReturnType<typeof skillTools>;
-  private mcp: McpHub;
-  /** The persona, followed by the list of skills when there are any. */
-  private instructions: string;
+  /** The persona, the skills and their MCP servers, reloaded between turns when their files change. */
+  private live: HotReload;
   private adapters = new Map<string, ChatAdapter>();
   private recent = new RecentLines();
   private turns = new KeyedQueue((conversationId, e) =>
@@ -94,11 +90,13 @@ export class Gwen {
     this.web = webTools(cfg.web);
     this.machine = cfg.sandbox ? new Sandbox(cfg.sandbox) : null;
     this.sandbox = this.machine ? sandboxTools(this.machine) : [];
-    const skills = loadSkills(cfg.skillsDir);
-    this.mcp = new McpHub([...skills.values()].flatMap((skill) => skill.mcp), cfg.mcp.callTimeoutMs);
-    this.skills = skillTools(skills, this.mcp);
-    this.instructions = [cfg.persona, skillIndex(skills)].filter(Boolean).join('\n\n');
-    log.info('skills loaded', { skills: [...skills.keys()], mcpServers: this.mcp.servers });
+    this.live = new HotReload({
+      skillsDir: cfg.skillsDir,
+      personaFile: cfg.personaFile,
+      persona: cfg.persona,
+      enabled: cfg.hotReload,
+      mcpCallTimeoutMs: cfg.mcp.callTimeoutMs,
+    });
     const researchClient = createClient(cfg.openrouterKey, cfg.research);
     this.research = new Research(cfg.research, researchClient, this.store, this.web, this.memory, (job) =>
       this.deliver(job),
@@ -145,7 +143,7 @@ export class Gwen {
   /** Close what the service holds open besides the adapters. */
   async stop(): Promise<void> {
     this.schedule.stop();
-    await this.mcp.close();
+    await this.live.close();
   }
 
   /** Answer a message from a person. */
@@ -308,6 +306,13 @@ export class Gwen {
       await adapter.send(target.conversationId, text, target.replyRef);
       this.record(target, 'Gwen', text, new Date());
     };
+    // Every turn starts here, whatever queued it: a message, a research result,
+    // a schedule, an automatic resume. Skill files and the persona that changed
+    // since the last turn are loaded now, and this run keeps what it gets here
+    // to its end, the requests for a handoff note included.
+    const live = this.live.begin();
+    if (live.skillsReloaded) record.skillsReloaded = true;
+    if (live.personaReloaded) record.personaReloaded = true;
     const stopTyping = adapter.typing(target.conversationId, target.replyRef);
     let sent = false;
     // Set once a handoff has begun, so a failure inside it is not handed off again.
@@ -339,8 +344,8 @@ export class Gwen {
     };
     const request = {
       ...modelFields(this.cfg.front, 'throughput'),
-      instructions: this.instructions,
-      tools: [...this.tools(target, asOf), ...extraTools],
+      instructions: live.loaded.instructions,
+      tools: [...this.tools(target, asOf, live.loaded.tools), ...extraTools],
       state,
       maxOutputTokens: this.cfg.front.maxOutputTokens,
       sessionId: target.conversationId.slice(0, 256),
@@ -427,6 +432,7 @@ export class Gwen {
       }
     } finally {
       stopTyping();
+      live.end();
       record.totalMs = Date.now() - started + (typeof record.prepMs === 'number' ? record.prepMs : 0);
       (record.error ? log.error : log.info)('turn', record);
     }
@@ -471,11 +477,11 @@ export class Gwen {
     });
   }
 
-  private tools(target: ReplyTarget, asOf: Date) {
+  private tools(target: ReplyTarget, asOf: Date, skills: ReturnType<typeof skillTools>) {
     return [
       ...this.web,
       ...this.sandbox,
-      ...this.skills,
+      ...skills,
       ...researchTools(this.research, target),
       ...memoryTools(this.memory, this.cfg.ownerName, target.conversationId),
       ...historyTools(this.transcript, {

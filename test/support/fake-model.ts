@@ -36,7 +36,7 @@ export interface FakeModel {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-export async function fakeModel(script: (request: FakeRequest) => FakeReply): Promise<FakeModel> {
+export async function fakeModel(script: (request: FakeRequest) => FakeReply | Promise<FakeReply>): Promise<FakeModel> {
   const requests: FakeRequest[] = [];
   const server: Server = createServer((req, res) => {
     let raw = '';
@@ -44,7 +44,8 @@ export async function fakeModel(script: (request: FakeRequest) => FakeReply): Pr
     req.on('end', async () => {
       const request: FakeRequest = { index: requests.length, body: JSON.parse(raw) };
       requests.push(request);
-      const reply = script(request);
+      // A script may wait: that holds this request open at the model.
+      const reply = await script(request);
       if (reply.silentMs) await sleep(reply.silentMs);
       if (res.destroyed) return;
       if (reply.status) {

@@ -1,9 +1,12 @@
 import { createServer, type Server } from 'node:http';
 
-// A one-tool MCP server over plain JSON responses, for tests: `wait` answers
-// after `ms` milliseconds.
+// An MCP server over plain JSON responses, for tests. Its tool `wait` answers
+// after `ms` milliseconds. Each name in `extra` is one more tool, which
+// answers with its own name. `methods` is every request received, in order:
+// one `initialize` per connection made.
 
-export async function fakeMcp(): Promise<{ url: string; close: () => Promise<void> }> {
+export async function fakeMcp(extra: string[] = []): Promise<{ url: string; methods: string[]; close: () => Promise<void> }> {
+  const methods: string[] = [];
   const server: Server = createServer((req, res) => {
     if (req.method !== 'POST') {
       res.writeHead(405).end();
@@ -19,6 +22,7 @@ export async function fakeMcp(): Promise<{ url: string; close: () => Promise<voi
           res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, ...body }));
         }, delay);
       };
+      methods.push(method);
       if (id === undefined) {
         res.writeHead(202).end();
       } else if (method === 'initialize') {
@@ -26,9 +30,14 @@ export async function fakeMcp(): Promise<{ url: string; close: () => Promise<voi
       } else if (method === 'tools/list') {
         reply({
           result: {
-            tools: [{ name: 'wait', description: 'Answer after ms milliseconds.', inputSchema: { type: 'object', properties: { ms: { type: 'number' } }, required: ['ms'] } }],
+            tools: [
+              { name: 'wait', description: 'Answer after ms milliseconds.', inputSchema: { type: 'object', properties: { ms: { type: 'number' } }, required: ['ms'] } },
+              ...extra.map((name) => ({ name, description: `Answer ${name}.`, inputSchema: { type: 'object', properties: {} } })),
+            ],
           },
         });
+      } else if (method === 'tools/call' && params.name !== 'wait') {
+        reply({ result: { content: [{ type: 'text', text: params.name }] } });
       } else if (method === 'tools/call') {
         reply({ result: { content: [{ type: 'text', text: 'waited' }] } }, Number(params.arguments.ms));
       } else {
@@ -40,6 +49,7 @@ export async function fakeMcp(): Promise<{ url: string; close: () => Promise<voi
   const { port } = server.address() as { port: number };
   return {
     url: `http://127.0.0.1:${port}/mcp`,
+    methods,
     close: () =>
       new Promise<void>((resolve) => {
         server.closeAllConnections();

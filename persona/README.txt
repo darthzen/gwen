@@ -6,7 +6,9 @@ Edit it here:
     https://github.com/darthzen/lab-fleet/blob/main/17-buzz/gwen/SOUL.md
 
 Commit and push that file to main. Fleet delivers it to the running pod as a
-ConfigMap and restarts Gwen with it; no image build is needed.
+ConfigMap, and from 0.9.5 Gwen reads it again at the start of her next turn
+after the mount is refreshed (about a minute): no restart and no image build.
+See "Hot reload of skills and the persona" in README.md.
 
 The service reads the persona from the file named by GWEN_PERSONA_FILE and
 refuses to start without it. To run Gwen locally with the deployed persona:

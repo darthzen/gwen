@@ -140,7 +140,12 @@ export interface Config {
   dataDir: string;
   /** Directory of skill files (see src/skills.ts). Empty means no skills. */
   skillsDir: string;
+  /** The persona as read at start. src/reload.ts reads the file again when it changes. */
   persona: string;
+  /** The file `persona` came from. */
+  personaFile: string;
+  /** Pick up a changed skills directory or persona file at the start of the next turn. */
+  hotReload: boolean;
   ownerName: string;
   /** IANA zone the owner lives in. Dates in search_history are read and shown in it. */
   timeZone: string;
@@ -179,6 +184,16 @@ function offOrAtLeast(name: string, fallback: number, min: number): number {
   return value;
 }
 
+/** A setting that is on or off. */
+function onOff(name: string, fallback: boolean): boolean {
+  const on = ['1', 'true', 'on', 'yes'];
+  const off = ['0', 'false', 'off', 'no'];
+  const value = text(name, fallback ? 'on' : 'off').toLowerCase();
+  if (on.includes(value)) return true;
+  if (off.includes(value)) return false;
+  throw new Error(`${name} must be one of ${[...on, ...off].join(', ')}; got ${JSON.stringify(value)}`);
+}
+
 function optionalNumber(name: string): number | undefined {
   return text(name, '') === '' ? undefined : number(name, 0);
 }
@@ -214,6 +229,8 @@ function timeZone(name: string, fallback: string): string {
 }
 
 export function loadConfig(): Config {
+  // No default: the persona lives outside this repo. See persona/README.txt.
+  const personaFile = text('GWEN_PERSONA_FILE');
   const adapters = list('GWEN_ADAPTERS', 'cli');
   const sandboxHost = text('GWEN_SANDBOX_HOST', '');
   const frontModel = text('GWEN_FRONT_MODEL', '@preset/gwen-front');
@@ -286,8 +303,9 @@ export function loadConfig(): Config {
       : null,
     dataDir: text('GWEN_DATA_DIR', './data'),
     skillsDir: text('GWEN_SKILLS_DIR', ''),
-    // No default: the persona lives outside this repo. See persona/README.txt.
-    persona: readFileSync(text('GWEN_PERSONA_FILE'), 'utf8').trim(),
+    persona: readFileSync(personaFile, 'utf8').trim(),
+    personaFile,
+    hotReload: onOff('GWEN_HOT_RELOAD', true),
     ownerName: text('GWEN_OWNER_NAME', 'Rick'),
     timeZone: timeZone('GWEN_TIMEZONE', 'UTC'),
     adapters,

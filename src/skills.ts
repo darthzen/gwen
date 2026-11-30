@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { log, errText } from './log.js';
@@ -24,6 +25,13 @@ import { log, errText } from './log.js';
 // streamable-HTTP address, and two optional settings: `bearer=<ENV VAR>` sends
 // that variable's value as a bearer token, so the token stays in the
 // environment and out of the file; `tools=a,b` offers only those tools.
+// Several skills may name one server (same name, same address): they share
+// one connection, each skill's load_skill lists the tools on its own `tools=`
+// line, and skill_tool reaches every tool any of them lists.
+//
+// The directory is read at start and again at the start of any turn in which
+// its content has changed (see src/reload.ts), so a changed, added or removed
+// file takes effect on the next turn without a restart.
 
 const NAME = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -77,24 +85,92 @@ export function parseSkill(source: string): Skill {
   return skill;
 }
 
+/** What a skills directory holds at one instant. */
+export interface SkillFiles {
+  /** A hash of every skill file's name and text. Two reads with the same one found the same skills. */
+  fingerprint: string;
+  /** Each `.md` file's text, or why it could not be read, in name order. */
+  files: Map<string, string | Error>;
+}
+
+/**
+ * Read every skill file in a directory, once. Throws when the directory
+ * itself cannot be read. Files are read through symbolic links, so on a
+ * Kubernetes ConfigMap mount (each file a link through `..data`) the text is
+ * that of the version the mount shows now; the fingerprint is of names and
+ * text and depends on nothing a file system may or may not update.
+ */
+export function readSkillFiles(dir: string): SkillFiles {
+  const hash = createHash('sha256');
+  const files = new Map<string, string | Error>();
+  for (const file of readdirSync(dir).filter((f) => f.endsWith('.md')).sort()) {
+    let text: string | Error;
+    try {
+      text = readFileSync(join(dir, file), 'utf8');
+    } catch (e) {
+      text = e instanceof Error ? e : new Error(String(e));
+    }
+    files.set(file, text);
+    hash.update(`${file}\0${typeof text === 'string' ? `=${text}` : `!${(text as NodeJS.ErrnoException).code ?? text.message}`}\0`);
+  }
+  return { fingerprint: hash.digest('hex'), files };
+}
+
+export interface SkillSet {
+  byName: Map<string, Skill>;
+  /** The skill each file gave, so a file that breaks later can keep its last good version. */
+  byFile: Map<string, Skill>;
+  /** Files that are not valid now and stand at the version in `previous`. */
+  kept: string[];
+}
+
+/**
+ * The skills a set of files gives. A file that is not a valid skill, or
+ * could not be read, keeps the skill the same file gave in `previous` and is
+ * logged as a warning; with no earlier version it is logged and left out. One
+ * bad file never takes the others with it.
+ */
+export function buildSkills(files: ReadonlyMap<string, string | Error>, previous: ReadonlyMap<string, Skill> = new Map()): SkillSet {
+  const set: SkillSet = { byName: new Map(), byFile: new Map(), kept: [] };
+  const add = (file: string, skill: Skill): void => {
+    if (set.byName.has(skill.name)) throw new Error(`a skill named ${skill.name} already exists`);
+    set.byName.set(skill.name, skill);
+    set.byFile.set(file, skill);
+  };
+  const failed: Array<[file: string, error: unknown]> = [];
+  for (const [file, text] of files) {
+    try {
+      if (typeof text !== 'string') throw text;
+      add(file, parseSkill(text));
+    } catch (e) {
+      failed.push([file, e]);
+    }
+  }
+  // After the valid files, so a kept version never takes a name from one.
+  for (const [file, error] of failed) {
+    const last = previous.get(file);
+    try {
+      if (!last) throw error;
+      add(file, last);
+      set.kept.push(file);
+      log.warn('skill kept at its last good version', { file, skill: last.name, error: errText(error) });
+    } catch (e) {
+      log.error('skill skipped', { file, error: errText(e) });
+    }
+  }
+  // In file order whichever way a skill got in, so the list in her instructions does not move.
+  set.byName = new Map([...files.keys()].flatMap((file) => (set.byFile.has(file) ? [[set.byFile.get(file)!.name, set.byFile.get(file)!] as const] : [])));
+  return set;
+}
+
 /**
  * Every valid skill in a directory, by name. A file that is not a valid skill
  * is logged and left out: one bad skill must not stop Gwen from starting.
  * An empty `dir` means skills are off.
  */
 export function loadSkills(dir: string): Map<string, Skill> {
-  const skills = new Map<string, Skill>();
-  if (!dir) return skills;
-  for (const file of readdirSync(dir).filter((f) => f.endsWith('.md')).sort()) {
-    try {
-      const skill = parseSkill(readFileSync(join(dir, file), 'utf8'));
-      if (skills.has(skill.name)) throw new Error(`a skill named ${skill.name} already exists`);
-      skills.set(skill.name, skill);
-    } catch (e) {
-      log.error('skill skipped', { file, error: errText(e) });
-    }
-  }
-  return skills;
+  if (!dir) return new Map();
+  return buildSkills(readSkillFiles(dir).files).byName;
 }
 
 /** The part of Gwen's instructions that lists her skills. Empty when she has none. */
