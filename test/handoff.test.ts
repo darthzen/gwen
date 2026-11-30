@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {
   Budget,
   Handoffs,
+  callsMade,
   copied,
   copiedNoteDirective,
   countStall,
@@ -13,6 +14,7 @@ import {
   frameInterrupted,
   frameResume,
   handoffDirective,
+  hostNote,
   itemsAdded,
   nextStep,
   section,
@@ -319,4 +321,71 @@ test('the work state is saved with the note', () => {
   assert.equal(handoffs.save(target, NOTE, 'steps', 0, new Date(), 0, 'aaa').work, 'aaa');
   assert.equal(handoffs.pending(target.conversationId)?.work, 'aaa');
   assert.equal('work' in handoffs.save(target, NOTE, 'steps', 0), false);
+});
+
+// A run that ended on a failed model request.
+
+const runState = [
+  { role: 'user', content: 'earlier question' },
+  { type: 'function_call', callId: 'old', name: 'web_search', arguments: '{"query":"old"}' },
+  { type: 'function_call_output', callId: 'old', output: '{}' },
+  { role: 'assistant', type: 'message', content: 'earlier answer' },
+  { role: 'user', content: 'build it' },
+  { type: 'function_call', callId: 'a', name: 'sandbox_run', arguments: '{"command":"git clone x"}' },
+  { type: 'function_call_output', callId: 'a', output: '{"exitCode":0}' },
+  { type: 'function_call', callId: 'b', name: 'sandbox_run', arguments: '{"command":"make"}' },
+];
+
+test('the calls a run made are the answered ones after its own input', () => {
+  assert.deepEqual(callsMade(runState, 'build it'), [{ name: 'sandbox_run', arguments: '{"command":"git clone x"}' }]);
+});
+
+test('a run whose input never reached the state has made no calls', () => {
+  // The first request failed: the state still ends with the turn before.
+  assert.deepEqual(callsMade(runState.slice(0, 4), 'build it'), []);
+  assert.deepEqual(callsMade(undefined, 'build it'), []);
+});
+
+test('the note request after an error says the step was lost, under the same headings', () => {
+  const directive = handoffDirective('Rick', false, true);
+  assert.match(directive, /^Your last step in this turn was lost to an error/);
+  assert.doesNotMatch(directive, /resource limit/);
+  for (const heading of ['Task:', 'Done:', 'State:', 'Next:', 'Open:']) assert.ok(directive.includes(heading));
+  assert.match(handoffDirective('Rick'), /^You have reached a resource limit/);
+});
+
+test('the host’s note for a first run has the task, the calls and a next step', () => {
+  const calls = [{ name: 'sandbox_run', arguments: `{"command":"${'x'.repeat(1000)}"}` }];
+  const note = hostNote({ from: undefined, input: 'Build the image.', calls, error: 'RequestTimeoutError: Request timed out', owner: 'Rick' });
+  assert.match(note, /^\[The host wrote this note, not you\. Your last run made 1 tool call and then a model request failed \(RequestTimeoutError: Request timed out\)/);
+  assert.match(note, /Task: what this run was given:\nBuild the image\./);
+  assert.match(note, /- sandbox_run \{"command":"x{288} \[\.\.\. 714 more characters\]/);
+  assert.equal(nextStep(note), 'Check what the tool calls listed in this note left behind (files, branches, commits, running jobs) before you repeat any of them.');
+  assert.ok(note.length < 2000);
+});
+
+test('the host’s note for a resumed run carries the note it started from, whole', () => {
+  const calls = Array.from({ length: 40 }, (_, i) => ({ name: 'sandbox_run', arguments: `{"command":"step ${i}"}` }));
+  const note = hostNote({ from: NOTE, input: 'ignored', calls, error: 'boom', owner: 'Rick' });
+  assert.ok(note.includes(NOTE));
+  assert.match(note, /\(10 earlier calls not shown\)\n- sandbox_run \{"command":"step 10"\}/);
+  assert.ok(note.endsWith('- sandbox_run {"command":"step 39"}'));
+  assert.doesNotMatch(note, /ignored/);
+  // The next step is still the one the carried note names.
+  assert.equal(nextStep(note), nextStep(NOTE));
+});
+
+test('a parked note waits for a person and is not resumed', () => {
+  const dir = dataDir();
+  const handoffs = new Handoffs(dir, { maxResumes: 5, stallNotes: 2, inputTokens: 0, items: 0 });
+  const pending = handoffs.save(target, NOTE, 'error', 0);
+  assert.equal(pending.capped, false);
+  handoffs.clear(target.conversationId);
+  const parked = handoffs.park(pending);
+  assert.equal(parked.id, pending.id);
+  const waiting = handoffs.pending(target.conversationId)!;
+  assert.equal(waiting.capped, true);
+  assert.equal(waiting.stopped, 'error');
+  assert.equal(waiting.reason, 'error');
+  assert.match(frameInterrupted(waiting), /A model error then stopped the task before it could carry on\. Answer the message below\./);
 });

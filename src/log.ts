@@ -16,6 +16,9 @@ export const log = {
   },
 };
 
+/** An error as one line. The cause is added when it says more: which limit ended a request, for one. */
 export function errText(e: unknown): string {
-  return e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+  if (!(e instanceof Error)) return String(e);
+  const cause = e.cause instanceof Error ? (e.cause.message.split('\n')[0] ?? '').slice(0, 200) : '';
+  return `${e.name}: ${e.message}${cause && !e.message.includes(cause) ? ` (${cause})` : ''}`;
 }

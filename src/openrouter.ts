@@ -7,8 +7,13 @@ import { localHttpClient } from './local.js';
 
 export const OPENROUTER_API = 'https://openrouter.ai/api';
 
-const TIMEOUT_MS = 90_000;
-
+// How long a model request may take is the model's `requestTimeoutMs`: the
+// SDK ends the request, body included, that long after it was sent. A
+// self-hosted server also gets `idleTimeoutMs` (see local.ts). A request that
+// ends on either limit is retried by the SDK only while less than
+// RETRIES.maxElapsedTime has passed since the first attempt, so with a limit
+// of a minute or more it is made once.
+//
 // The SDK's default keeps retrying a failing request for an hour, once a
 // minute. A request that fails the same way every time then holds its
 // conversation's queue for that hour and the user hears nothing. A minute is
@@ -20,26 +25,29 @@ const RETRIES = {
   retryConnectionErrors: true,
 } as const;
 
+type RetryConfig = NonNullable<ConstructorParameters<typeof OpenRouter>[0]>['retryConfig'];
+
 /**
  * The client for one model. A model with a `baseUrl` is served from that
  * address (a self-hosted llama-server); every other model goes to OpenRouter.
+ * `retryConfig` is for tests, which cannot wait out a minute of retries.
  */
-export function createClient(apiKey: string, cfg: ModelConfig): OpenRouter {
+export function createClient(apiKey: string, cfg: ModelConfig, retryConfig: RetryConfig = RETRIES): OpenRouter {
   if (cfg.baseUrl) {
     return new OpenRouter({
       apiKey: cfg.apiKey || 'local',
       serverURL: cfg.baseUrl,
-      httpClient: localHttpClient(),
-      timeoutMs: TIMEOUT_MS,
-      retryConfig: RETRIES,
+      httpClient: localHttpClient(cfg.idleTimeoutMs),
+      timeoutMs: cfg.requestTimeoutMs,
+      retryConfig,
     });
   }
   return new OpenRouter({
     apiKey,
     httpReferer: 'https://github.com/darthzen/gwen',
     appTitle: 'Gwen',
-    timeoutMs: TIMEOUT_MS,
-    retryConfig: RETRIES,
+    timeoutMs: cfg.requestTimeoutMs,
+    retryConfig,
   });
 }
 

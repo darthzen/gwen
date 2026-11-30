@@ -28,11 +28,29 @@ import { safe, writeAtomic } from './store.js';
 // last note at the top of its context, the model copies it. A copied note is
 // asked for once more (settleNote), and one that is still a copy counts
 // neither for nor against a stall: it says nothing about the work.
+//
+// A run can also end because a model request failed: a timeout, or a server
+// that is down past the SDK's retries. When that happens after tools have
+// run, the work so far is real and is still in the conversation state, so the
+// run ends the way a limit ends it, with reason `error`:
+//
+//   request fails ─> the model is asked once for a note (tools off)
+//                 ─> if that fails too, the host writes the note from the
+//                    tool calls the run made (hostNote)
+//                 ─> saved, cleared and resumed like any other handoff
+//
+// It counts as a resume like any other, so the resume limit and the stall
+// check bound it. A request that fails before any tool has run is not handed
+// off: nothing was done, and resuming would only fail again. When that
+// request was itself a resume, its note is parked (Handoffs.park) for the
+// owner to continue, so a server that stays down ends the chain after one
+// failed resume without losing the task.
 
-export type StopReason = 'steps' | 'tokens' | 'items';
+/** What ended a run in a handoff: a limit, or a failed model request. */
+export type StopReason = 'steps' | 'tokens' | 'items' | 'error';
 
 /** What ended a chain of automatic resumes. */
-export type StopCause = 'resumes' | 'stalled';
+export type StopCause = 'resumes' | 'stalled' | 'error';
 
 /** How much of a next step is compared and shown. */
 const STEP_CHARS = 400;
@@ -228,11 +246,14 @@ export function itemsAdded(steps: readonly Step[]): number {
  * What the model is told on the final, tool-less request of a run that hit a
  * limit. `resumed` is true when the run itself began from a handoff note:
  * that note is then at the top of the conversation, and the model has to be
- * told not to hand it back.
+ * told not to hand it back. `failed` is true when the note is asked for
+ * because a model request failed, not because a limit was reached.
  */
-export function handoffDirective(owner: string, resumed = false): string {
+export function handoffDirective(owner: string, resumed = false, failed = false): string {
   return [
-    'You have reached a resource limit for this turn, and tools are no longer available. Do not attempt to call any more tools.',
+    failed
+      ? 'Your last step in this turn was lost to an error between you and the host (a timeout or a server fault), so the turn is being stopped here and tools are no longer available. Do not attempt to call any more tools. Whatever you were writing in that step was not run. Every tool result above is real.'
+      : 'You have reached a resource limit for this turn, and tools are no longer available. Do not attempt to call any more tools.',
     'Your conversation history is about to be cleared. You will continue this task in a fresh turn, and the note you write now is the only thing you will have. Write that handoff note to yourself, in plain text, under these headings:',
     `Task: what ${owner} asked for, in their words where the wording matters, and what done looks like.`,
     'Done: what is finished, and what you verified.',
@@ -245,6 +266,72 @@ export function handoffDirective(owner: string, resumed = false): string {
         ]
       : []),
     'Write only the note. Keep it under 600 words.',
+  ].join('\n\n');
+}
+
+/** One tool call a run made, as far as the host's own note shows it. */
+export interface MadeCall {
+  name: string;
+  arguments: string;
+}
+
+/**
+ * The tool calls a run has made so far, read from the conversation state it
+ * last saved: every call that has a result, after the run's own input. Empty
+ * when the input is not in the state, which is the case until the first model
+ * request of the run has been answered.
+ */
+export function callsMade(messages: unknown, input: string): MadeCall[] {
+  if (!Array.isArray(messages)) return [];
+  const items = messages as Array<{ role?: string; type?: string; content?: unknown; callId?: string; name?: string; arguments?: unknown }>;
+  const start = items.findLastIndex((item) => item?.role === 'user' && item.content === input);
+  if (start < 0) return [];
+  const run = items.slice(start + 1);
+  const answered = new Set(run.filter((item) => item?.type === 'function_call_output').map((item) => item.callId));
+  return run
+    .filter((item) => item?.type === 'function_call' && answered.has(item.callId))
+    .map((item) => ({ name: item.name ?? '', arguments: typeof item.arguments === 'string' ? item.arguments : '' }));
+}
+
+const HOST_NOTE_CALLS = 30;
+const HOST_NOTE_ARG_CHARS = 300;
+const HOST_NOTE_INPUT_CHARS = 4_000;
+
+function clipped(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)} [... ${text.length - max} more characters]` : text;
+}
+
+/**
+ * The handoff note the host writes when a run ended on a model error and the
+ * model could not be asked for one. It has only what the host can see: what
+ * the run was given and which tool calls it made. `from` is the note the run
+ * started from, if any, and is carried whole: it is still the best account of
+ * the task.
+ */
+export function hostNote(opts: { from: string | undefined; input: string; calls: readonly MadeCall[]; error: string; owner: string }): string {
+  const { from, calls } = opts;
+  const shown = calls.slice(-HOST_NOTE_CALLS);
+  const list = [
+    ...(calls.length > shown.length ? [`(${calls.length - shown.length} earlier calls not shown)`] : []),
+    ...shown.map((call) => `- ${call.name} ${clipped(call.arguments, HOST_NOTE_ARG_CHARS)}`),
+  ].join('\n');
+  const preface = `[The host wrote this note, not you. Your last run made ${calls.length} tool call${calls.length === 1 ? '' : 's'} and then a model request failed (${clipped(opts.error, 200)}), and you could not be asked for a note. The calls are listed below, oldest first, arguments shortened. Their results were lost with the conversation; what they changed on your machine was not.]`;
+  const check = 'Check what the tool calls listed in this note left behind (files, branches, commits, running jobs) before you repeat any of them.';
+  if (from !== undefined) {
+    return [
+      preface,
+      `${check} Then carry on from the note below, which is the note that run started from and has nothing in it that the run did.`,
+      from,
+      `Tool calls made after that note was written:\n${list}`,
+    ].join('\n\n');
+  }
+  return [
+    preface,
+    `Task: what this run was given:\n${clipped(opts.input, HOST_NOTE_INPUT_CHARS)}`,
+    'Done: not recorded. See the tool calls under State.',
+    `State: tool calls this run made:\n${list}`,
+    `Next:\n1. ${check}\n2. Carry on with the task from where they left it.`,
+    `Open: nothing has been reported to ${opts.owner} about this task yet.`,
   ].join('\n\n');
 }
 
@@ -281,7 +368,7 @@ function stuckWarning(pending: Pending, owner: string): string {
 /** Put in front of a person's message that arrives while a handoff is waiting. */
 export function frameInterrupted(pending: Pending): string {
   const next = pending.capped
-    ? 'You had reached the limit on automatic resumes and stopped. Answer the message below. Continue the task from the note only if it asks you to.'
+    ? `${pending.stopped === 'error' ? 'A model error then stopped the task before it could carry on.' : 'You had reached the limit on automatic resumes and stopped.'} Answer the message below. Continue the task from the note only if it asks you to.`
     : 'You will continue the task automatically right after this turn. Answer the message below first. If it tells you to stop the task or changes what the task is, call cancel_resume.';
   return `[You ran out of room on a task and wrote the handoff note below; your earlier conversation was cleared. ${next}]\n\n${pending.text}\n\n[End of handoff note]`;
 }
@@ -349,6 +436,16 @@ export class Handoffs {
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * Put a note that was being resumed back, stopped: the resume failed before
+   * it did anything. Nothing is queued; the owner's next message gets the note.
+   */
+  park(pending: Pending): Pending {
+    const parked: Pending = { ...pending, capped: true, stopped: 'error' };
+    this.write(parked);
+    return parked;
   }
 
   /** A person spoke: the count of resumes in a row starts again. */
