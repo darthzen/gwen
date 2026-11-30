@@ -93,3 +93,67 @@ export async function routeMessage(
     return { route: null, picked: null, confidence: 0, ms: Date.now() - started, error: errText(e) };
   }
 }
+
+/** At or above this probability two next steps count as the same unsolved problem. */
+export const SAME_PROBLEM = 0.6;
+
+const ProgressResponse = z.object({
+  answers: z.object({
+    progress: z.object({
+      type: z.literal('choice'),
+      choice: z.enum(['same_problem', 'moved_on']),
+      probabilities: z.record(z.string(), z.number()).optional(),
+      confidence: z.number().optional(),
+    }),
+  }),
+});
+
+export interface Progress {
+  /** Probability that the two steps are the same unsolved problem. 0 when Jev could not be asked. */
+  same: number;
+  ms: number;
+  error?: string;
+}
+
+/**
+ * Whether a task's next step is still the problem it was a full run ago.
+ * `previous` and `next` are the first next steps of two handoff notes in a
+ * row. On Gwen's own notes of 2026-11-30 a run stuck on one bug scored 0.70 to
+ * 1.00 and a run moving through its work scored under 0.4. Any failure counts
+ * as progress: an outage must not stop a healthy task.
+ */
+export async function sameProblem(cfg: JevConfig, apiKey: string, previous: string, next: string): Promise<Progress> {
+  const started = Date.now();
+  try {
+    const { answers } = await requestJson({
+      service: 'jev',
+      url: `${OPENROUTER_API}/alpha/decisions`,
+      bearer: apiKey,
+      timeoutMs: cfg.timeoutMs,
+      schema: ProgressResponse,
+      body: {
+        model: cfg.model,
+        state: { previous_next_step: previous, new_next_step: next },
+        questions: {
+          progress: {
+            type: 'choice',
+            instructions:
+              'An agent wrote `previous_next_step` as the first thing to do next, then worked a full session, then wrote `new_next_step` as the first thing to do next. Which describes the pair?',
+            criteria: {
+              same_problem:
+                'Both steps are attempts at the same unsolved problem: the same bug, failure or blocker, possibly reworded or attacked from another angle. The earlier step was not completed.',
+              moved_on:
+                'The earlier step was completed or dropped, and the new step is different work: a later item in a sequence, a new part of the task, or an unrelated problem.',
+            },
+          },
+        },
+      },
+    });
+    const { choice, probabilities, confidence } = answers.progress;
+    const same = probabilities?.same_problem ?? (choice === 'same_problem' ? (confidence ?? 1) : 1 - (confidence ?? 1));
+    return { same, ms: Date.now() - started };
+  } catch (e) {
+    log.warn('jev unavailable', { error: errText(e) });
+    return { same: 0, ms: Date.now() - started, error: errText(e) };
+  }
+}

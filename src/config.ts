@@ -44,6 +44,8 @@ export interface ModelConfig {
 export interface HandoffConfig {
   /** Automatic resumes in a row before Gwen stops and reports. 0 turns handoff off. */
   maxResumes: number;
+  /** Stop and report when this many handoff notes in a row carry on the same unsolved problem. 0 is off. */
+  stallNotes: number;
   /** Hand off when one round's prompt reaches this many tokens. 0 is off. */
   inputTokens: number;
   /** Hand off when one run has added this many history items. 0 is off. */
@@ -193,6 +195,7 @@ export function loadConfig(): Config {
     },
     handoff: {
       maxResumes: number('GWEN_MAX_RESUMES', 10),
+      stallNotes: number('GWEN_STALL_NOTES', 2),
       inputTokens: number('GWEN_HANDOFF_INPUT_TOKENS', 180_000),
       items: number('GWEN_HANDOFF_ITEMS', 80),
     },
