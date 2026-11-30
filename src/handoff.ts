@@ -20,8 +20,14 @@ import { safe, writeAtomic } from './store.js';
 // Two things end a chain of resumes and hand the task back to the owner: the
 // limit on resumes in a row, and a stall. A stall is several notes in a row
 // whose first next step is the same unsolved problem (judged by Jev, see
-// sameProblem in jev.ts). Without it a task stuck on one bug runs every
-// resume it is allowed, each a full run, before anyone is told.
+// sameProblem in jev.ts) written by runs that left no new commit on Gwen's
+// machine (see workState in sandbox.ts). Without it a task stuck on one bug
+// runs every resume it is allowed, each a full run, before anyone is told.
+//
+// A note is the model's account and can be wrong in one known way: with the
+// last note at the top of its context, the model copies it. A copied note is
+// asked for once more (settleNote), and one that is still a copy counts
+// neither for nor against a stall: it says nothing about the work.
 
 export type StopReason = 'steps' | 'tokens' | 'items';
 
@@ -40,6 +46,125 @@ export function nextStep(note: string): string {
   const section = /^(?:\*\*|#+ )?Next\b[^\n]*\n([\s\S]*?)(?=^(?:\*\*|#+ )?(?:Task|Done|State|Open)\b|$(?![\s\S]))/m.exec(note)?.[1] ?? '';
   const item = /^\s*(?:\d+[.)]|[-*])\s*(.+)/m.exec(section)?.[1] ?? section.trim();
   return item.slice(0, STEP_CHARS);
+}
+
+const HEADING = /^(?:\*\*|#+ )?(Task|Done|State|Next|Open)\b/;
+
+/** Text with every run of whitespace made one space, for comparing notes. */
+export function normalise(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/** One section of a note, heading line included, normalised. Empty when the note has no such heading. */
+export function section(note: string, name: 'Task' | 'Done' | 'State' | 'Next' | 'Open'): string {
+  const lines: string[] = [];
+  let inside = false;
+  for (const line of note.split('\n')) {
+    const heading = HEADING.exec(line)?.[1];
+    if (heading) inside = heading === name;
+    if (inside) lines.push(line);
+  }
+  return normalise(lines.join('\n'));
+}
+
+/**
+ * Whether `note` is the note its run started from, written out again: the
+ * same text, or the same "Done" and "Next" sections. Whitespace is ignored.
+ */
+export function copied(previous: string, note: string): boolean {
+  if (normalise(previous) === normalise(note)) return true;
+  const done = section(note, 'Done');
+  const next = section(note, 'Next');
+  return done !== '' && next !== '' && done === section(previous, 'Done') && next === section(previous, 'Next');
+}
+
+/** What the model is told when the note it wrote is the note its run started from. */
+export function copiedNoteDirective(): string {
+  return [
+    'The note you just wrote is unchanged from the note this turn started with. This turn did work after that note was written, and your note does not show it.',
+    'Write the handoff note again, under the same headings. "Done" must include what this turn did. "Next" must start with the first thing that is not yet done.',
+    'Tools are still not available. Write only the note. Keep it under 600 words.',
+  ].join('\n\n');
+}
+
+export interface SettledNote {
+  /** The note to save. */
+  note: string;
+  /** True when the model was asked for the note a second time. */
+  retried: boolean;
+  /** True when the note that is kept is a copy of the one the run started from. */
+  copied: boolean;
+  /** Why the second request produced nothing, when it did not. */
+  error?: string;
+}
+
+/**
+ * Reject a copied note once. `from` is the note the run started from, if it
+ * started from one; `ask` makes one more tool-less request with the given
+ * directive and returns the model's text. A second copy, an empty answer or a
+ * failed request keeps what there is: the task must still be carried on.
+ */
+export async function settleNote(from: string | undefined, note: string, ask: (directive: string) => Promise<string>): Promise<SettledNote> {
+  if (from === undefined || !copied(from, note)) return { note, retried: false, copied: false };
+  try {
+    const second = (await ask(copiedNoteDirective())).trim();
+    if (!second) return { note, retried: true, copied: true, error: 'empty' };
+    return { note: second, retried: true, copied: copied(from, second) };
+  } catch (e) {
+    return { note, retried: true, copied: true, error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/** What the note before this one left behind for the stall check. */
+export interface Checkpoint {
+  /** Its first next step. */
+  step: string;
+  /** Notes in a row, ending with it, that counted towards a stall. */
+  stalled: number;
+  /** The work state on Gwen's machine when it was written, if that was read. */
+  work?: string;
+}
+
+/** What is known at a handoff, for the stall check. */
+export interface StallCheck {
+  /** Undefined for the first note of a chain. */
+  before: Checkpoint | undefined;
+  /** This note's first next step. */
+  step: string;
+  /** This note is a copy of the one before it, even after being asked for again. */
+  copied: boolean;
+  /** False when there is no machine to read a work state from. */
+  probed: boolean;
+  /** The work state now. Undefined when it was not read, or reading it failed. */
+  work: string | undefined;
+  /** At or above this probability two steps are the same unsolved problem. */
+  threshold: number;
+  /** Jev's reading of two next steps. Asked only when nothing else settles it. */
+  judge: (previous: string, next: string) => Promise<{ same: number; ms: number; error?: string }>;
+}
+
+/**
+ * How many notes in a row, this one included, count towards a stall, and
+ * what to put in the turn log about it.
+ *
+ * A note counts only when both hold: its first next step is the same unsolved
+ * problem as the note before it, and the run that wrote it left the work
+ * state as it found it. Either reading failing counts as progress: an outage
+ * must not stop a healthy task. With no machine there is no work state, and
+ * the next step decides alone.
+ *
+ * A copied note is no evidence either way, so the count stays where it was.
+ */
+export async function countStall(check: StallCheck): Promise<{ stalled: number; fields: Record<string, unknown> }> {
+  const { before, step } = check;
+  if (!before) return { stalled: 0, fields: {} };
+  if (check.copied) return { stalled: before.stalled, fields: { stalled: before.stalled } };
+  const workMoved = check.probed ? !check.work || !before.work || check.work !== before.work : undefined;
+  if (workMoved) return { stalled: 0, fields: { workMoved, stalled: 0 } };
+  if (!before.step || !step) return { stalled: 0, fields: { workMoved } };
+  const progress = await check.judge(before.step, step);
+  const stalled = progress.same >= check.threshold ? before.stalled + 1 : 0;
+  return { stalled, fields: { workMoved, sameProblem: progress.same, stalled, stallMs: progress.ms, stallError: progress.error } };
 }
 
 /** The part of an SDK step the budget reads. */
@@ -99,8 +224,13 @@ export function itemsAdded(steps: readonly Step[]): number {
   );
 }
 
-/** What the model is told on the final, tool-less request of a run that hit a limit. */
-export function handoffDirective(owner: string): string {
+/**
+ * What the model is told on the final, tool-less request of a run that hit a
+ * limit. `resumed` is true when the run itself began from a handoff note:
+ * that note is then at the top of the conversation, and the model has to be
+ * told not to hand it back.
+ */
+export function handoffDirective(owner: string, resumed = false): string {
   return [
     'You have reached a resource limit for this turn, and tools are no longer available. Do not attempt to call any more tools.',
     'Your conversation history is about to be cleared. You will continue this task in a fresh turn, and the note you write now is the only thing you will have. Write that handoff note to yourself, in plain text, under these headings:',
@@ -109,6 +239,11 @@ export function handoffDirective(owner: string): string {
     'State: the exact name of everything you will need again: branches, file paths, directories, commands, URLs, job ids. Files in the sandbox survive; your memory of this conversation does not.',
     'Next: the next concrete step, then the steps after it, in order.',
     `Open: anything unresolved, and anything that needs ${owner}.`,
+    ...(resumed
+      ? [
+          'The handoff note at the top of this conversation was written before this turn started. It has nothing in it that this turn did. Do not copy it. Write what is true now: "Done" includes what this turn finished, and "Next" starts with the first thing that is not yet done.',
+        ]
+      : []),
     'Write only the note. Keep it under 600 words.',
   ].join('\n\n');
 }
@@ -123,8 +258,10 @@ export interface Pending {
   capped: boolean;
   /** Why it was stopped, when it was: the resume limit, or a stall. */
   stopped?: StopCause;
-  /** Notes in a row, ending with this one, that carried on the same unsolved problem as the note before. */
+  /** Notes in a row, ending with this one, that counted towards a stall. See countStall. */
   stalled: number;
+  /** The work state on Gwen's machine when the note was written, if it was read. */
+  work?: string;
   reason: StopReason;
   text: string;
   at: string;
@@ -178,10 +315,10 @@ export class Handoffs {
 
   /**
    * Record a new note. `resumesSoFar` is how many automatic resumes in a row
-   * led here; `stalled` is how many notes in a row, this one included, carried
-   * on the same unsolved problem as the one before.
+   * led here; `stalled` is how many notes in a row, this one included, counted
+   * towards a stall; `work` is the work state on Gwen's machine now.
    */
-  save(target: ReplyTarget, text: string, reason: StopReason, resumesSoFar: number, at = new Date(), stalled = 0): Pending {
+  save(target: ReplyTarget, text: string, reason: StopReason, resumesSoFar: number, at = new Date(), stalled = 0, work?: string): Pending {
     const resume = resumesSoFar + 1;
     const stopped: StopCause | undefined =
       this.cfg.stallNotes > 0 && stalled >= this.cfg.stallNotes ? 'stalled' : resume > this.cfg.maxResumes ? 'resumes' : undefined;
@@ -192,6 +329,7 @@ export class Handoffs {
       capped: stopped !== undefined,
       ...(stopped ? { stopped } : {}),
       stalled,
+      ...(work ? { work } : {}),
       reason,
       text,
       at: at.toISOString(),
