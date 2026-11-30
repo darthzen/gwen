@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { Client } from '@modelcontextprotocol/client';
 import { hasExecuteFunction, isGeneratorTool, type ToolWithExecute, type ToolWithGenerator } from '@openrouter/agent';
 import { createMCPTools, type MCPToolsHandle } from '@openrouter/agent/mcp';
 import { z } from 'zod';
@@ -9,7 +11,22 @@ import type { McpServerRef } from './skills.js';
 // class, so a server costs no context until its skill is loaded.
 
 const CONNECT_TIMEOUT_MS = 15_000;
-const CALL_TIMEOUT_MS = 120_000;
+/** How long one tool call may take unless GWEN_MCP_CALL_TIMEOUT_MS says otherwise. */
+export const DEFAULT_CALL_TIMEOUT_MS = 120_000;
+/** How long past the call limit the hub waits for the MCP client to give up by itself. */
+const CALL_SLACK_MS = 5_000;
+
+// The MCP client ends any request after 60 s unless the request says
+// otherwise, and the Agent SDK's tool wrapper passes no limit and offers no
+// setting for one. So a call made through the hub carries the hub's limit
+// here, on its way into the client. The client is the one that has to know:
+// on a timeout it tells the server to cancel the call.
+const callLimit = new AsyncLocalStorage<number>();
+const callTool = Client.prototype.callTool;
+Client.prototype.callTool = function (this: Client, params, options) {
+  const timeout = callLimit.getStore();
+  return callTool.call(this, params, timeout === undefined ? options : { timeout, ...options });
+} as typeof callTool;
 
 export interface McpToolInfo {
   server: string;
@@ -57,7 +74,11 @@ export class McpHub {
    * same address; a second address under one name is refused, because
    * skill_tool addresses a server by name alone.
    */
-  constructor(refs: Iterable<McpServerRef>, private version = '0') {
+  constructor(
+    refs: Iterable<McpServerRef>,
+    private callTimeoutMs = DEFAULT_CALL_TIMEOUT_MS,
+    private version = '0',
+  ) {
     for (const ref of refs) {
       const known = this.refs.get(ref.name);
       if (known && known.url !== ref.url) {
@@ -137,7 +158,17 @@ export class McpHub {
       throw new Error(`arguments for ${server}/${tool} are not valid: ${z.prettifyError(parsed.error)}`);
     }
     try {
-      return await withTimeout(run(found, parsed.data), CALL_TIMEOUT_MS, `${server}/${tool}`);
+      // The client's own limit ends the call first and cancels it on the
+      // server. The outer one is for a client that never answers.
+      const limit = this.callTimeoutMs;
+      return await withTimeout(
+        callLimit.run(limit, () => run(found, parsed.data)),
+        limit + CALL_SLACK_MS,
+        `${server}/${tool}`,
+      ).catch((e: unknown) => {
+        if (e instanceof Error && e.message === 'Request timed out') throw new Error(`${server}/${tool} timed out after ${limit / 1000} s`);
+        throw e;
+      });
     } catch (e) {
       // The connection may be the cause (a restarted server forgets the
       // session), so the next call starts from a new one.

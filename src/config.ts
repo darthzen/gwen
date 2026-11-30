@@ -80,6 +80,11 @@ export interface WebConfig {
   firecrawlUrl: string;
 }
 
+export interface McpConfig {
+  /** How long one call to an MCP tool may take before Gwen gives up on it. */
+  callTimeoutMs: number;
+}
+
 export interface SandboxConfig {
   /** Empty disables the sandbox tool. */
   host: string;
@@ -112,6 +117,7 @@ export interface Config {
   jev: JevConfig;
   memory: MemoryConfig;
   web: WebConfig;
+  mcp: McpConfig;
   /** Present only when GWEN_SANDBOX_HOST is set. */
   sandbox: SandboxConfig | null;
   dataDir: string;
@@ -140,6 +146,12 @@ function number(name: string, fallback: number): number {
   if (raw === '') return fallback;
   const value = Number(raw);
   if (!Number.isFinite(value)) throw new Error(`${name} must be a number, got ${JSON.stringify(raw)}`);
+  return value;
+}
+
+function positive(name: string, fallback: number): number {
+  const value = number(name, fallback);
+  if (value <= 0) throw new Error(`${name} must be greater than 0, got ${value}`);
   return value;
 }
 
@@ -227,6 +239,9 @@ export function loadConfig(): Config {
     web: {
       searxngUrl: text('SEARXNG_URL', 'http://searxng.searxng.svc.cluster.local:8080'),
       firecrawlUrl: text('FIRECRAWL_URL', 'http://api.firecrawl.svc.cluster.local:3002'),
+    },
+    mcp: {
+      callTimeoutMs: positive('GWEN_MCP_CALL_TIMEOUT_MS', 120_000),
     },
     sandbox: sandboxHost
       ? {

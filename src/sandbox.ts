@@ -87,8 +87,38 @@ export class Clip {
   }
 }
 
+/**
+ * Prints a hash of the committed work on the machine: every git repository
+ * under the home directory (hidden directories and node_modules left out),
+ * with its HEAD commit and each local branch. A commit, a new branch or a new
+ * clone changes it. An edit that is not committed does not, and neither does a
+ * fetch: a run stuck on one bug edits files all day, so only a commit is taken
+ * as work that moved.
+ */
+export const WORK_STATE_COMMAND = [
+  `find "$HOME" -maxdepth 5 -name .git -not -path "$HOME/.*" -not -path '*/node_modules/*' 2>/dev/null | sort |`,
+  `while read -r g; do d=$(dirname "$g"); echo "$d"; git -C "$d" rev-parse -q --verify HEAD 2>/dev/null;`,
+  `git -C "$d" for-each-ref --format='%(refname) %(objectname)' refs/heads 2>/dev/null; done | sha256sum | cut -c1-64`,
+].join(' ');
+
+const WORK_STATE_TIMEOUT_S = 20;
+
 export class Sandbox {
   constructor(private cfg: SandboxConfig) {}
+
+  /**
+   * The hash WORK_STATE_COMMAND prints, or undefined when the machine could
+   * not be asked or answered with anything else. Never rejects.
+   */
+  async workState(): Promise<string | undefined> {
+    try {
+      const { exitCode, stdout } = await this.run({ command: WORK_STATE_COMMAND, timeoutSeconds: WORK_STATE_TIMEOUT_S });
+      const hash = stdout.trim();
+      return exitCode === 0 && /^[0-9a-f]{64}$/.test(hash) ? hash : undefined;
+    } catch {
+      return undefined;
+    }
+  }
 
   /** Run one command to completion. Rejects only when the machine cannot be reached or logged into. */
   run({ command, timeoutSeconds, stdin = '' }: RunOptions): Promise<RunResult> {
