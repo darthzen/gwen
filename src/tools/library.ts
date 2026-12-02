@@ -2,7 +2,8 @@ import { tool } from '@openrouter/agent';
 import { z } from 'zod';
 import type { Hindsight, RecallOptions } from '../memory.js';
 
-// The library: reference material Gwen was asked to study, filed by topic.
+// The library: shared, synthesized knowledge of subjects Gwen was asked to
+// study, filed by topic and readable by other bots. Task research never goes in.
 // Unlike memory it is never searched before a turn; these tools are the only
 // way in. Research reports reach it through start_research's libraryTopic.
 
@@ -33,10 +34,10 @@ export function libraryTools(memory: Hindsight) {
   const libraryFile = tool({
     name: 'library_file',
     description:
-      'File one piece of reference material in your library: a passage, a page you fetched, notes on a source. General knowledge about a subject goes here; facts about the owner go to remember instead. For research with several sources, use start_research with libraryTopic and let the report be filed for you.',
+      'File your own synthesis in the shared library: what a source or a body of sources establishes about a subject, never the source text itself. Other assistants read it too, so write general knowledge of the subject, not notes about Rick, his systems or a task; facts about Rick go to remember instead. Only for a subject Rick asked you to study. For research with several sources, use start_research with libraryTopic and let the report be filed for you.',
     inputSchema: z.object({
       topic,
-      content: z.string().min(40).describe('The material itself, in full sentences that stand on their own.'),
+      content: z.string().min(40).describe('Your synthesis, in full sentences that stand on their own: what is established, where sources disagree, what is unknown.'),
       source: z.string().min(4).describe('Where it came from: URL, or title and author, plus the kind of source.'),
     }),
     execute: async ({ topic, content, source }) => ({ filed: true, topic: await memory.fileInLibrary(topic, content, source) }),

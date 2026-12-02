@@ -127,9 +127,19 @@ export class Hindsight {
 
   /**
    * File material in the library under a topic. `source` says where it came
-   * from and is returned with every fact drawn from it. Returns the topic tag.
+   * from and is returned with every fact drawn from it. Hindsight extracts
+   * facts from `context` as well as `content`, so `source` must be a short
+   * provenance line: anything else that should travel with the material
+   * (a research question, a job id) goes in `metadata`, which is stored but
+   * not extracted. Returns the topic tag.
    */
-  async fileInLibrary(topic: string, content: string, source: string, documentId?: string): Promise<string> {
+  async fileInLibrary(
+    topic: string,
+    content: string,
+    source: string,
+    documentId?: string,
+    metadata?: Record<string, string>,
+  ): Promise<string> {
     if (!this.enabled) throw new Error('memory is not configured');
     const tag = topicTag(topic);
     if (!tag) throw new Error(`topic ${JSON.stringify(topic)} has no letters or digits`);
@@ -141,6 +151,7 @@ export class Hindsight {
           timestamp: new Date().toISOString(),
           tags: [tag],
           ...(documentId ? { document_id: documentId } : {}),
+          ...(metadata ? { metadata } : {}),
         },
       ],
       async: true,

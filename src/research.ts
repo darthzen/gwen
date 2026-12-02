@@ -21,7 +21,7 @@ Method: search, then read the pages that matter. Prefer primary sources (officia
 Report: lead with the answer in two or three sentences. Then the supporting points, each with the URL it came from. Say plainly what you could not establish and what is uncertain. Do not pad. Do not invent a figure, date, version or URL: if you did not read it on a page in this session, leave it out or mark it unverified.`;
 
 /** Added to the worker's input when its report will be kept as reference material. */
-const LIBRARY_NOTE = `This report will be filed as reference material and read again later without this conversation. Write every point as a full sentence that stands on its own. Next to each URL name the kind of source (peer-reviewed study, clinical or official guidance, vendor documentation, news, personal account) and the year it was published when the page states one. Where good sources disagree, report both positions.`;
+const LIBRARY_NOTE = `This report will be filed in a shared library of subject knowledge and read again later, by other assistants too, without this conversation. Write about the subject in general: leave out the person who asked, their systems or projects, the task that prompted the question, and any recommendation addressed to them. Write every point as a full sentence that stands on its own. Next to each URL name the kind of source (peer-reviewed study, clinical or official guidance, vendor documentation, news, personal account) and the year it was published when the page states one. Where good sources disagree, report both positions.`;
 
 const MAX_REPORT_TOKENS = 4096;
 const TOOL_TIMEOUT_MS = 60_000;
@@ -134,9 +134,12 @@ export class Research {
   /** File a finished report in the library when the job asked for it. A failure is recorded, not thrown. */
   private async file(job: Job): Promise<void> {
     if (!job.libraryTopic || !job.report) return;
-    const source = `Research report by ${this.agentName}'s research worker, ${now().slice(0, 10)}, job ${job.id}. Question: ${job.question}`;
+    // The question stays out of the source line: Hindsight extracts facts from
+    // it, and a question about Rick's lab would file his lab in the library.
+    const source = `Research report by ${this.agentName}'s research worker, ${now().slice(0, 10)}, job ${job.id}, topic ${job.libraryTopic}`;
+    const metadata = { question: job.question, jobId: job.id };
     try {
-      job.library = { filedAs: await this.memory.fileInLibrary(job.libraryTopic, job.report, source, job.id) };
+      job.library = { filedAs: await this.memory.fileInLibrary(job.libraryTopic, job.report, source, job.id, metadata) };
     } catch (e) {
       job.library = { error: errText(e) };
     }
