@@ -257,9 +257,18 @@ export async function handleProfileCommand(
     return reply;
   }
 
+  // Asking for what already runs is not a switch: the watcher ignores a same-name
+  // rewrite, so writing a notice here would fire a stale confirmation on some
+  // later, unrelated restart. Reply and stop.
+  if (command.name === activeProfile(rt.file)) {
+    const reply = `Already on ${command.name}: ${via(rt.front)}.`;
+    await adapter.send(message.conversationId, reply, message.replyRef);
+    return reply;
+  }
+
   // A set: record who asked before touching the selector, so the confirmation can
   // go back to this conversation even if the profile itself turns out to be bad.
-  await writeFileSyncNotice(rt.noticeFile, {
+  writeNotice(rt.noticeFile, {
     adapter: adapter.name,
     conversationId: message.conversationId,
     replyRef: message.replyRef,
@@ -281,7 +290,7 @@ export async function handleProfileCommand(
 }
 
 /** Write the notice. The replyRef is JSON, so a later process can read it back. */
-async function writeFileSyncNotice(file: string, notice: ProfileNotice): Promise<void> {
+function writeNotice(file: string, notice: ProfileNotice): void {
   const tmp = `${file}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(notice)}\n`);
   renameSync(tmp, file);
@@ -296,17 +305,6 @@ function unlinkNotice(file: string): void {
   }
 }
 
-/**
- * After every adapter has started: if a `set` happened in the previous process,
- * confirm the result in the conversation that asked for it.
- *
- * Read and deleted first, before anything is sent, so a failure here cannot leave
- * the notice to fire again on the next start. The active profile is re-read from the
- * selector rather than trusted from the notice: if the ConfigMap was redeployed over
- * the request, or the named profile turns out unreadable, what runs is what gets
- * reported. Errors are logged and never thrown; a confirmation is not worth killing
- * a healthy process over.
- */
 /**
  * After every adapter has started: if a `set` happened in the previous process,
  * confirm the result in the conversation that asked for it.
