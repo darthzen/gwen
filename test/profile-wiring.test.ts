@@ -129,6 +129,24 @@ test('set writes the notice and the selector, and confirms with the drain budget
   }
 });
 
+test('setting the profile that is already active is a no-op', async () => {
+  const f = fixture('local');
+  const adapter = new FakeAdapter();
+  try {
+    const handled = await handleProfileCommand(adapter, f.message('/profile local'), f.rt);
+    assert.notEqual(handled, undefined, 'a command must be reported as handled');
+    assert.equal(
+      adapter.sent[0]!.text,
+      'Already on local: qwen3.8-27b-uncensored via http://llama-server.ai.svc.cluster.local:8080/v1.',
+    );
+    assert.equal(adapter.sent.length, 1, 'exactly one reply, no Switching promise');
+    assert.equal(existsSync(f.noticeFile), false, 'a no-op must leave no notice for a later restart');
+    assert.equal(activeProfile(f.file), 'local', 'the selector is not rewritten');
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
 test('a failed set leaves no notice and answers with the error', async () => {
   const f = fixture('local');
   const adapter = new FakeAdapter();
