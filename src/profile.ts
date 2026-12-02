@@ -10,8 +10,9 @@
 // Nothing here reads process.env on its own: applyProfile takes the env it mutates,
 // so a test can hand it a plain object.
 
-import { existsSync, readFileSync, readdirSync, renameSync, watchFile, unwatchFile, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, renameSync, rmSync, watchFile, unwatchFile, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { log } from './log.js';
 
 /** The only variable names a profile may set. Secrets are not in this namespace. */
 export const PROFILE_KEY = /^GWEN_(FRONT|RESEARCH)_[A-Z_]+$/;
@@ -183,4 +184,171 @@ export function drainThenExit(
     const timer = setTimeout(finish, timeoutMs);
     void idle().then(finish, finish);
   });
+}
+
+/** The part of a chat adapter the profile switch needs: somewhere to answer. */
+export interface ProfileAdapter {
+  readonly name: string;
+  send(conversationId: string, text: string, replyRef: unknown): Promise<void>;
+}
+
+/** The part of an incoming message the profile switch needs. */
+export interface ProfileMessage {
+  conversationId: string;
+  replyRef: unknown;
+  text: string;
+}
+
+/** Where a `set` remembers who asked, so the restarted process can confirm there.
+ * JSON-serialisable for the same reason ReplyTarget is: it survives the restart.
+ * The message text is not kept; a confirmation does not need it. */
+export interface ProfileNotice {
+  adapter: string;
+  conversationId: string;
+  replyRef: unknown;
+  name: string;
+}
+
+export interface ProfileRuntime {
+  /** The whole env, so an applied profile reaches the next loadConfig. */
+  env: NodeJS.ProcessEnv;
+  dir: string;
+  file: string;
+  drainMs: number;
+  /** The model in force right now, as this process started. */
+  front: { model: string; baseUrl: string };
+  noticeFile: string;
+}
+
+/** `via <url>`, or `via openrouter` when the front is on the default endpoint. */
+function via(front: { model: string; baseUrl: string }): string {
+  return `Front: ${front.model} via ${front.baseUrl || 'openrouter'}`;
+}
+
+/**
+ * Answer a `/profile` command, or return undefined so the message goes to Gwen.
+ *
+ * The adapters filter by owner before a message reaches here (telegram does it in
+ * `receive()` in src/adapters/telegram/adapter.ts), so this handler trusts that no
+ * one but the owner can switch models. It is deliberately read-only about env:
+ * `show` reports what this process started with, because the front model cannot
+ * change under a running Gwen — the switch happens by restarting.
+ */
+export async function handleProfileCommand(
+  adapter: ProfileAdapter,
+  message: ProfileMessage,
+  rt: ProfileRuntime,
+): Promise<string | undefined> {
+  const command = parseProfileCommand(message.text);
+  if (command === undefined) return undefined;
+
+  if (rt.dir === '') {
+    const reply = 'Profiles are not configured.';
+    await adapter.send(message.conversationId, reply, message.replyRef);
+    return reply;
+  }
+
+  if (command.kind === 'show') {
+    const active = activeProfile(rt.file) ?? '(none)';
+    const available = listProfiles(rt.dir).join(', ');
+    const reply = `Profile: ${active}. ${via(rt.front)}.\nAvailable: ${available}.`;
+    await adapter.send(message.conversationId, reply, message.replyRef);
+    return reply;
+  }
+
+  // A set: record who asked before touching the selector, so the confirmation can
+  // go back to this conversation even if the profile itself turns out to be bad.
+  await writeFileSyncNotice(rt.noticeFile, {
+    adapter: adapter.name,
+    conversationId: message.conversationId,
+    replyRef: message.replyRef,
+    name: command.name,
+  });
+  try {
+    setProfile(rt.dir, rt.file, command.name);
+  } catch (e) {
+    // The switch never happened; the notice would be a false promise.
+    unlinkNotice(rt.noticeFile);
+    const reply = e instanceof Error ? e.message : String(e);
+    await adapter.send(message.conversationId, reply, message.replyRef);
+    return reply;
+  }
+  const seconds = Math.round(rt.drainMs / 1000);
+  const reply = `Switching to ${command.name}. I'll restart when I'm idle (up to ${seconds} s) and confirm here.`;
+  await adapter.send(message.conversationId, reply, message.replyRef);
+  return reply;
+}
+
+/** Write the notice. The replyRef is JSON, so a later process can read it back. */
+async function writeFileSyncNotice(file: string, notice: ProfileNotice): Promise<void> {
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(notice)}\n`);
+  renameSync(tmp, file);
+}
+
+/** Remove the notice, ignoring the case where it was never written. */
+function unlinkNotice(file: string): void {
+  try {
+    rmSync(file);
+  } catch {
+    /* already gone */
+  }
+}
+
+/**
+ * After every adapter has started: if a `set` happened in the previous process,
+ * confirm the result in the conversation that asked for it.
+ *
+ * Read and deleted first, before anything is sent, so a failure here cannot leave
+ * the notice to fire again on the next start. The active profile is re-read from the
+ * selector rather than trusted from the notice: if the ConfigMap was redeployed over
+ * the request, or the named profile turns out unreadable, what runs is what gets
+ * reported. Errors are logged and never thrown; a confirmation is not worth killing
+ * a healthy process over.
+ */
+/**
+ * After every adapter has started: if a `set` happened in the previous process,
+ * confirm the result in the conversation that asked for it.
+ *
+ * Read and deleted first, before anything is sent, so a failure here cannot leave
+ * the notice to fire again on the next start. The active profile is re-read from the
+ * selector rather than trusted from the notice: if the ConfigMap was redeployed over
+ * the request, or the named profile turns out unreadable, what runs is what gets
+ * reported. `error` is what startup's applyProfile reported, if it reported anything.
+ * Failures are logged and never thrown; a confirmation is not worth killing a
+ * healthy process over.
+ */
+export async function sendStartupNotice(
+  adapters: ProfileAdapter[],
+  noticeFile: string,
+  rt: { dir: string; file: string; front: { model: string; baseUrl: string }; error?: string },
+): Promise<void> {
+  if (!existsSync(noticeFile)) return;
+
+  let notice: ProfileNotice;
+  try {
+    notice = JSON.parse(readFileSync(noticeFile, 'utf8')) as ProfileNotice;
+  } catch (e) {
+    unlinkNotice(noticeFile);
+    log.warn('profile_notice_unreadable', { error: e instanceof Error ? e.message : String(e) });
+    return;
+  }
+  unlinkNotice(noticeFile);
+
+  const adapter = adapters.find((a) => a.name === notice.adapter);
+  if (!adapter) {
+    log.warn('profile_notice_no_adapter', { adapter: notice.adapter, name: notice.name });
+    return;
+  }
+
+  const active = activeProfile(rt.file);
+  const text =
+    active === notice.name
+      ? `Back on profile ${active}: ${via(rt.front)}.`
+      : `Asked for ${notice.name} but running ${active ?? '(none)'}${rt.error ? `: ${rt.error}` : ''}.`;
+  try {
+    await adapter.send(notice.conversationId, text, notice.replyRef);
+  } catch (e) {
+    log.warn('profile_notice_send_failed', { error: e instanceof Error ? e.message : String(e), name: notice.name });
+  }
 }

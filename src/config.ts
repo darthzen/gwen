@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 // All configuration comes from the environment and is read once, here. Every
 // setting has its name, default and validation on one line of loadConfig.
@@ -138,6 +139,13 @@ export interface Config {
   /** Present only when GWEN_SANDBOX_HOST is set. */
   sandbox: SandboxConfig | null;
   dataDir: string;
+  /**
+   * WP-01: where the model profiles live. `dir` is GWEN_PROFILES_DIR, empty when the
+   * switch is not configured at all; `file` is the one-line selector naming the
+   * active profile; `drainMs` is how long a profile switch waits for a turn in
+   * progress before restarting anyway.
+   */
+  profiles: { dir: string; file: string; drainMs: number };
   /** Directory of skill files (see src/skills.ts). Empty means no skills. */
   skillsDir: string;
   /** The persona as read at start. src/reload.ts reads the file again when it changes. */
@@ -231,6 +239,7 @@ function timeZone(name: string, fallback: string): string {
 export function loadConfig(): Config {
   // No default: the persona lives outside this repo. See persona/README.txt.
   const personaFile = text('GWEN_PERSONA_FILE');
+  const dataDir = text('GWEN_DATA_DIR', './data');
   const adapters = list('GWEN_ADAPTERS', 'cli');
   const sandboxHost = text('GWEN_SANDBOX_HOST', '');
   const frontModel = text('GWEN_FRONT_MODEL', '@preset/gwen-front');
@@ -301,7 +310,12 @@ export function loadConfig(): Config {
           hostKey: text('GWEN_SANDBOX_HOST_KEY', ''),
         }
       : null,
-    dataDir: text('GWEN_DATA_DIR', './data'),
+    dataDir,
+    profiles: {
+      dir: text('GWEN_PROFILES_DIR', ''),
+      file: text('GWEN_PROFILE_FILE', join(dataDir, 'model-profile')),
+      drainMs: positive('GWEN_PROFILE_DRAIN_MS', 120_000),
+    },
     skillsDir: text('GWEN_SKILLS_DIR', ''),
     persona: readFileSync(personaFile, 'utf8').trim(),
     personaFile,
