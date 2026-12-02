@@ -49,6 +49,11 @@ const ERROR_CHARS = 200;
 /** Added to the error reply when the task a failed resume was carrying is kept. */
 const PARKED = ' The task is saved: tell me to continue and I will pick it up from its last note.';
 
+/** The speaker label for the bot's own turns, from the config's agentName. */
+export function botSpeaker(cfg: Config): string {
+  return cfg.agentName;
+}
+
 // This model is known to return empty turns now and then. Silence is the one
 // outcome the user cannot interpret.
 const EMPTY_REPLY = 'I came back with nothing on that one. Ask me again, or rephrase it.';
@@ -80,11 +85,11 @@ export class Gwen {
   private chain = new Map<string, Checkpoint & { resume: number }>();
 
   constructor(private cfg: Config) {
-    this.client = createClient(cfg.openrouterKey, cfg.front);
+    this.client = createClient(cfg.openrouterKey, cfg.front, undefined, cfg.agentName);
     this.store = new Store(cfg.dataDir, cfg.history);
     this.transcript = new Transcript(cfg.dataDir);
     this.handoffs = new Handoffs(cfg.dataDir, cfg.handoff);
-    const backfilled = this.transcript.backfill(this.store.rawConversations());
+    const backfilled = this.transcript.backfill(this.store.rawConversations(), cfg.agentName);
     if (backfilled) log.info('transcript backfilled from conversation state', { lines: backfilled });
     this.memory = new Hindsight(cfg.memory);
     this.web = webTools(cfg.web);
@@ -97,9 +102,15 @@ export class Gwen {
       enabled: cfg.hotReload,
       mcpCallTimeoutMs: cfg.mcp.callTimeoutMs,
     });
-    const researchClient = createClient(cfg.openrouterKey, cfg.research);
-    this.research = new Research(cfg.research, researchClient, this.store, this.web, this.memory, (job) =>
-      this.deliver(job),
+    const researchClient = createClient(cfg.openrouterKey, cfg.research, undefined, cfg.agentName);
+    this.research = new Research(
+      cfg.research,
+      researchClient,
+      this.store,
+      this.web,
+      this.memory,
+      (job) => this.deliver(job),
+      cfg.agentName,
     );
     this.schedule = new Scheduler(
       new ScheduleStore(cfg.dataDir),
@@ -304,7 +315,7 @@ export class Gwen {
     }
     const send = async (text: string): Promise<void> => {
       await adapter.send(target.conversationId, text, target.replyRef);
-      this.record(target, 'Gwen', text, new Date());
+      this.record(target, botSpeaker(this.cfg), text, new Date());
     };
     // Every turn starts here, whatever queued it: a message, a research result,
     // a schedule, an automatic resume. Skill files and the persona that changed
@@ -359,7 +370,7 @@ export class Gwen {
     };
     const post = async (message: string): Promise<void> => {
       await send(message);
-      this.recent.add(target.conversationId, 'Gwen', message);
+      this.recent.add(target.conversationId, botSpeaker(this.cfg), message);
     };
     const budget = this.handoffs.enabled
       ? new Budget({
@@ -398,7 +409,7 @@ export class Gwen {
       const reply = text || EMPTY_REPLY;
       await send(reply);
       sent = true;
-      this.recent.add(target.conversationId, 'Gwen', reply);
+      this.recent.add(target.conversationId, botSpeaker(this.cfg), reply);
       record.replyChars = reply.length;
     } catch (e) {
       record.error = errText(e);
@@ -483,7 +494,7 @@ export class Gwen {
       ...this.sandbox,
       ...skills,
       ...researchTools(this.research, target),
-      ...memoryTools(this.memory, this.cfg.ownerName, target.conversationId),
+      ...memoryTools(this.memory, this.cfg.ownerName, target.conversationId, this.cfg.agentName),
       ...historyTools(this.transcript, {
         ownerName: this.cfg.ownerName,
         timeZone: this.cfg.timeZone,

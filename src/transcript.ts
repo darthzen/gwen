@@ -113,9 +113,9 @@ export class Transcript {
    * that predates the transcript. Does nothing once the transcript has a file.
    * Returns how many lines it wrote.
    */
-  backfill(states: unknown[]): number {
+  backfill(states: unknown[], agentName: string = 'Gwen'): number {
     if (this.files().length) return 0;
-    const entries = states.flatMap(entriesFromState).sort((a, b) => a.t.localeCompare(b.t));
+    const entries = states.flatMap((state) => entriesFromState(state, agentName)).sort((a, b) => a.t.localeCompare(b.t));
     const months = new Map<string, string[]>();
     for (const e of entries) {
       const path = this.file(e.t);
@@ -184,7 +184,7 @@ interface StoredItem {
  * so only that is kept; machine-generated inputs (research results) are not
  * lines of conversation and are skipped, though the reply to one is kept.
  */
-export function entriesFromState(state: unknown): Entry[] {
+export function entriesFromState(state: unknown, agentName: string = 'Gwen'): Entry[] {
   const s = state as { id?: string; createdAt?: number; messages?: StoredItem[] };
   if (typeof s?.id !== 'string' || !Array.isArray(s.messages)) return [];
   const conversation = s.id;
@@ -197,7 +197,7 @@ export function entriesFromState(state: unknown): Entry[] {
     entries.push({ t: new Date(clock).toISOString(), adapter, conversation, speaker, text });
   };
   const flush = (): void => {
-    if (reply) add(0, 'Gwen', reply);
+    if (reply) add(0, agentName, reply);
     reply = '';
   };
 

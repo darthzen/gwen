@@ -43,6 +43,8 @@ export class Research {
     private memory: Hindsight,
     /** Called once per job when it ends, whether it succeeded or failed. */
     private onSettled: (job: Job) => void,
+    /** The bot's own name, used in the restart error and the library source line. */
+    private agentName: string = 'Gwen',
   ) {}
 
   /** `libraryTopic`, when given, files the finished report in the library under that topic. */
@@ -80,7 +82,7 @@ export class Research {
   recover(): Job[] {
     const jobs = this.store.listJobs();
     for (const job of jobs) {
-      if (job.status === 'running') this.settle(job, { error: 'Gwen restarted while this was running' });
+      if (job.status === 'running') this.settle(job, { error: `${this.agentName} restarted while this was running` });
     }
     return jobs.filter((job) => !job.delivered);
   }
@@ -132,7 +134,7 @@ export class Research {
   /** File a finished report in the library when the job asked for it. A failure is recorded, not thrown. */
   private async file(job: Job): Promise<void> {
     if (!job.libraryTopic || !job.report) return;
-    const source = `Research report by Gwen's research worker, ${now().slice(0, 10)}, job ${job.id}. Question: ${job.question}`;
+    const source = `Research report by ${this.agentName}'s research worker, ${now().slice(0, 10)}, job ${job.id}. Question: ${job.question}`;
     try {
       job.library = { filedAs: await this.memory.fileInLibrary(job.libraryTopic, job.report, source, job.id) };
     } catch (e) {

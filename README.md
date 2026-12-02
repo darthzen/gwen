@@ -35,7 +35,7 @@ GWEN_PERSONA_FILE=~/Developer/lab-fleet/17-buzz/gwen/SOUL.md \
 npm test
 ```
 
-`HINDSIGHT_API_KEY` enables memory; without it Gwen runs without.
+GWEN_AGENT_NAME names the bot in her own speaker label (transcripts, history and the OpenRouter app title); empty means the default `Gwen`. `HINDSIGHT_API_KEY` enables memory; without it Gwen runs without.
 `GWEN_SANDBOX_HOST` and `GWEN_SANDBOX_KEY_FILE` give her the `sandbox_run`
 tool, a shell on her own machine over SSH; without a host she has no such tool. The Buzz
 adapter needs `GWEN_ADAPTERS=buzz`, `BUZZ_RELAY_URL`, `BUZZ_PRIVATE_KEY` and

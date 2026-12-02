@@ -32,7 +32,7 @@ type RetryConfig = NonNullable<ConstructorParameters<typeof OpenRouter>[0]>['ret
  * address (a self-hosted llama-server); every other model goes to OpenRouter.
  * `retryConfig` is for tests, which cannot wait out a minute of retries.
  */
-export function createClient(apiKey: string, cfg: ModelConfig, retryConfig: RetryConfig = RETRIES): OpenRouter {
+export function createClient(apiKey: string, cfg: ModelConfig, retryConfig: RetryConfig = RETRIES, agentName: string = 'Gwen'): OpenRouter {
   if (cfg.baseUrl) {
     return new OpenRouter({
       apiKey: cfg.apiKey || 'local',
@@ -45,7 +45,7 @@ export function createClient(apiKey: string, cfg: ModelConfig, retryConfig: Retr
   return new OpenRouter({
     apiKey,
     httpReferer: 'https://github.com/darthzen/gwen',
-    appTitle: 'Gwen',
+    appTitle: agentName,
     timeoutMs: cfg.requestTimeoutMs,
     retryConfig,
   });

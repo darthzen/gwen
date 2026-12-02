@@ -155,6 +155,8 @@ export interface Config {
   /** Pick up a changed skills directory or persona file at the start of the next turn. */
   hotReload: boolean;
   ownerName: string;
+  /** The bot's own name, from GWEN_AGENT_NAME; the speaker label in transcripts and history. */
+  agentName: string;
   /** IANA zone the owner lives in. Dates in search_history are read and shown in it. */
   timeZone: string;
   adapters: string[];
@@ -320,6 +322,7 @@ export function loadConfig(): Config {
     persona: readFileSync(personaFile, 'utf8').trim(),
     personaFile,
     hotReload: onOff('GWEN_HOT_RELOAD', true),
+    agentName: text('GWEN_AGENT_NAME', 'Gwen'),
     ownerName: text('GWEN_OWNER_NAME', 'Rick'),
     timeZone: timeZone('GWEN_TIMEZONE', 'UTC'),
     adapters,
