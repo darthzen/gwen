@@ -293,6 +293,31 @@ decides. A model named any other way defaults to `none` (front) or `low`
 `src/local.ts` is the whole of the difference: llama-server's Responses API
 omits fields the Agent SDK requires, and that file fills them in.
 
+## Model profiles
+
+A profile is one env-style file that switches which models Gwen runs on, so a
+change is one name rather than a dozen variables. Profiles live in
+`$GWEN_PROFILES_DIR` as `<name>.env`; the active one is named on the first line
+of `$GWEN_PROFILE_FILE`. A profile may set only `GWEN_FRONT_*` and
+`GWEN_RESEARCH_*` names — anything else is reported and ignored, so a secret can
+never arrive through this path. Lines are `KEY=VALUE`; blank lines and `#`
+comments are skipped, and an empty value means "use the default".
+
+```sh
+# local.env — self-hosted front, research still on OpenRouter
+GWEN_FRONT_MODEL=qwen3.8-27b-uncensored
+GWEN_FRONT_BASE_URL=http://llama-server.ai.svc.cluster.local:8080/v1
+```
+
+Three ways to switch, all of them just rewriting the selector: edit the
+ConfigMap and redeploy; `kubectl exec deploy/gwen -n buzz -- node dist/profile-cli.js
+set local`; or `/profile local` in chat (`/profile` alone shows the active profile
+and the list). A chat or exec switch takes effect once the current turn has drained,
+waiting at most `GWEN_PROFILE_DRAIN_MS` (120000), then restarts and confirms.
+
+`local` needs `ai/llama-server` running. If it is down, Gwen answers nothing
+until the request timeout; switch back before that, or delete the selector.
+
 ### How long a model request may take
 
 | Limit | Setting | Default |
