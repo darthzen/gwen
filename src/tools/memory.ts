@@ -12,13 +12,13 @@ const scope = z.enum(MEMORY_SCOPES);
 /** A deliberate recall can afford more time and more text than the per-turn prefetch. */
 const DELIBERATE_RECALL: RecallOptions = { budget: 'mid', maxTokens: 2000, timeoutMs: 15_000 };
 
-export function memoryTools(memory: Hindsight, ownerName: string, conversationId: string) {
+export function memoryTools(memory: Hindsight, ownerName: string, conversationId: string, agentName: string = 'Gwen') {
   const remember = tool({
     name: 'remember',
     description: `Save one durable fact to long-term memory. scope "user": a fact, decision or preference of ${ownerName}'s. scope "self": a note that only concerns how you work. Save only what was actually said or verified, in one or two plain sentences.`,
     inputSchema: z.object({ content: z.string().min(8), scope }),
     execute: async ({ content, scope }) => {
-      const bank = await memory.retain(scope, content, `Gwen concierge, conversation ${conversationId}`);
+      const bank = await memory.retain(scope, content, `${agentName} concierge, conversation ${conversationId}`);
       return { saved: true, bank };
     },
   });

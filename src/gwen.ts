@@ -49,6 +49,11 @@ const ERROR_CHARS = 200;
 /** Added to the error reply when the task a failed resume was carrying is kept. */
 const PARKED = ' The task is saved: tell me to continue and I will pick it up from its last note.';
 
+/** The speaker label for the bot's own turns, from the config's agentName. */
+export function botSpeaker(cfg: Config): string {
+  return cfg.agentName;
+}
+
 // This model is known to return empty turns now and then. Silence is the one
 // outcome the user cannot interpret.
 const EMPTY_REPLY = 'I came back with nothing on that one. Ask me again, or rephrase it.';
@@ -304,7 +309,7 @@ export class Gwen {
     }
     const send = async (text: string): Promise<void> => {
       await adapter.send(target.conversationId, text, target.replyRef);
-      this.record(target, 'Gwen', text, new Date());
+      this.record(target, botSpeaker(this.cfg), text, new Date());
     };
     // Every turn starts here, whatever queued it: a message, a research result,
     // a schedule, an automatic resume. Skill files and the persona that changed
@@ -359,7 +364,7 @@ export class Gwen {
     };
     const post = async (message: string): Promise<void> => {
       await send(message);
-      this.recent.add(target.conversationId, 'Gwen', message);
+      this.recent.add(target.conversationId, botSpeaker(this.cfg), message);
     };
     const budget = this.handoffs.enabled
       ? new Budget({
@@ -398,7 +403,7 @@ export class Gwen {
       const reply = text || EMPTY_REPLY;
       await send(reply);
       sent = true;
-      this.recent.add(target.conversationId, 'Gwen', reply);
+      this.recent.add(target.conversationId, botSpeaker(this.cfg), reply);
       record.replyChars = reply.length;
     } catch (e) {
       record.error = errText(e);
