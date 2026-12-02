@@ -220,9 +220,10 @@ export interface ProfileRuntime {
   noticeFile: string;
 }
 
-/** `via <url>`, or `via openrouter` when the front is on the default endpoint. */
+/** `<model> via <url>`, with `openrouter` standing in for the default endpoint.
+ * Both reply formats use it; each adds its own label. */
 function via(front: { model: string; baseUrl: string }): string {
-  return `Front: ${front.model} via ${front.baseUrl || 'openrouter'}`;
+  return `${front.model} via ${front.baseUrl || 'openrouter'}`;
 }
 
 /**
@@ -251,7 +252,7 @@ export async function handleProfileCommand(
   if (command.kind === 'show') {
     const active = activeProfile(rt.file) ?? '(none)';
     const available = listProfiles(rt.dir).join(', ');
-    const reply = `Profile: ${active}. ${via(rt.front)}.\nAvailable: ${available}.`;
+    const reply = `Profile: ${active}. Front: ${via(rt.front)}.\nAvailable: ${available}.`;
     await adapter.send(message.conversationId, reply, message.replyRef);
     return reply;
   }
