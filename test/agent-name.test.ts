@@ -120,7 +120,8 @@ const STATE = {
   id: 'telegram:1',
   createdAt: 1763721600000,
   messages: [
-    { role: 'user', content: 'hello there' },
+    // Framed as the bot stores user turns; unframed ones are skipped by design.
+    { role: 'user', content: '<context machine-generated="true">\nnow: 2025-11-21T10:40:00Z UTC\nchannel: telegram\n</context>\n\nRick: hello there' },
     { role: 'assistant', content: [{ type: 'output_text', text: 'hi Rick' }] },
   ],
 };
@@ -158,9 +159,10 @@ test('createClient uses the agent name as the OpenRouter appTitle', () => {
     requestTimeoutMs: 90_000,
     idleTimeoutMs: 0,
   };
-  const client: { appTitle?: string } = createClient('test-key', cfg, undefined, 'Alice') as never;
-  assert.equal(client.appTitle, 'Alice');
-  assert.doesNotMatch(String(client.appTitle), /Gwen/);
+  // The SDK keeps the constructor options on _options; appTitle is not a public property.
+  const client: { _options: { appTitle?: string } } = createClient('test-key', cfg, undefined, 'Alice') as never;
+  assert.equal(client._options.appTitle, 'Alice');
+  assert.doesNotMatch(String(client._options.appTitle), /Gwen/);
 });
 
 // ---- 5. the research worker strings --------------------------------------------
@@ -256,7 +258,8 @@ test('the remember tool retains with the agent name in the context', async () =>
   } as unknown as Hindsight;
   const tools = memoryTools(memory, 'Rick', 'telegram:1', 'Alice');
   const remember = tools[0]!;
-  await remember.execute({ content: 'Rick likes the color blue.', scope: 'user' } as never);
+  // tool() returns { type, function: { name, inputSchema, execute, ... } }.
+  await remember.function.execute({ content: 'Rick likes the color blue.', scope: 'user' } as never, undefined as never);
   assert.match(context, /Alice/);
   assert.doesNotMatch(context, /Gwen/);
 });

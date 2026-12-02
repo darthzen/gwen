@@ -85,11 +85,11 @@ export class Gwen {
   private chain = new Map<string, Checkpoint & { resume: number }>();
 
   constructor(private cfg: Config) {
-    this.client = createClient(cfg.openrouterKey, cfg.front);
+    this.client = createClient(cfg.openrouterKey, cfg.front, undefined, cfg.agentName);
     this.store = new Store(cfg.dataDir, cfg.history);
     this.transcript = new Transcript(cfg.dataDir);
     this.handoffs = new Handoffs(cfg.dataDir, cfg.handoff);
-    const backfilled = this.transcript.backfill(this.store.rawConversations());
+    const backfilled = this.transcript.backfill(this.store.rawConversations(), cfg.agentName);
     if (backfilled) log.info('transcript backfilled from conversation state', { lines: backfilled });
     this.memory = new Hindsight(cfg.memory);
     this.web = webTools(cfg.web);
@@ -102,9 +102,15 @@ export class Gwen {
       enabled: cfg.hotReload,
       mcpCallTimeoutMs: cfg.mcp.callTimeoutMs,
     });
-    const researchClient = createClient(cfg.openrouterKey, cfg.research);
-    this.research = new Research(cfg.research, researchClient, this.store, this.web, this.memory, (job) =>
-      this.deliver(job),
+    const researchClient = createClient(cfg.openrouterKey, cfg.research, undefined, cfg.agentName);
+    this.research = new Research(
+      cfg.research,
+      researchClient,
+      this.store,
+      this.web,
+      this.memory,
+      (job) => this.deliver(job),
+      cfg.agentName,
     );
     this.schedule = new Scheduler(
       new ScheduleStore(cfg.dataDir),
@@ -488,7 +494,7 @@ export class Gwen {
       ...this.sandbox,
       ...skills,
       ...researchTools(this.research, target),
-      ...memoryTools(this.memory, this.cfg.ownerName, target.conversationId),
+      ...memoryTools(this.memory, this.cfg.ownerName, target.conversationId, this.cfg.agentName),
       ...historyTools(this.transcript, {
         ownerName: this.cfg.ownerName,
         timeZone: this.cfg.timeZone,

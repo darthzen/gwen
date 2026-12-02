@@ -113,9 +113,9 @@ export class Transcript {
    * that predates the transcript. Does nothing once the transcript has a file.
    * Returns how many lines it wrote.
    */
-  backfill(states: unknown[]): number {
+  backfill(states: unknown[], agentName: string = 'Gwen'): number {
     if (this.files().length) return 0;
-    const entries = states.flatMap((state) => entriesFromState(state)).sort((a, b) => a.t.localeCompare(b.t));
+    const entries = states.flatMap((state) => entriesFromState(state, agentName)).sort((a, b) => a.t.localeCompare(b.t));
     const months = new Map<string, string[]>();
     for (const e of entries) {
       const path = this.file(e.t);
