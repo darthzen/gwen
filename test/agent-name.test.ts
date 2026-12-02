@@ -221,9 +221,11 @@ test('research restarts jobs with the agent name in the error', () => {
 test('research files the library source line with the agent name', async () => {
   const { research } = researchWithAlice();
   let source = '';
+  let meta: Record<string, string> | undefined;
   const memory = {
-    fileInLibrary: async (_topic: string, _content: string, src: string) => {
+    fileInLibrary: async (_topic: string, _content: string, src: string, _id?: string, md?: Record<string, string>) => {
       source = src;
+      meta = md;
       return 'tag';
     },
   } as unknown as Hindsight;
@@ -244,6 +246,10 @@ test('research files the library source line with the agent name', async () => {
   await (r as unknown as { file(job: typeof job): Promise<void> }).file({ ...job, status: 'done', report: 'the report' });
   assert.match(source, /Alice/);
   assert.doesNotMatch(source, /Gwen/);
+  // The question is extracted into facts if it rides in the source line.
+  assert.doesNotMatch(source, /what is up/);
+  assert.match(source, /adhd/);
+  assert.deepEqual(meta, { question: 'what is up', jobId: 'r-test2' });
 });
 
 // ---- 6. the memory retain context ----------------------------------------------

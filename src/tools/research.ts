@@ -19,7 +19,7 @@ export function researchTools(research: Research, target: ReplyTarget) {
       libraryTopic: z
         .string()
         .default('')
-        .describe('Set this only when the research is study material to keep: the finished report is then filed in your library under this topic. Leave empty for a one-off question.'),
+        .describe('Set this only when Rick has asked you to study a subject: the finished report is then filed in the shared library under this topic. Never for task research (evaluating a tool, choosing software, answering one question), however many reports it takes. Leave empty otherwise.'),
     }),
     execute: async ({ question, context, libraryTopic }) => {
       const job = research.start(target, question, context, libraryTopic.trim() || undefined);
