@@ -20,6 +20,13 @@ export interface Incoming {
   replyRef: unknown;
   text: string;
   senderName: string;
+  /** Set when the sender is a peer bot, not the owner. Chat commands are never run for it. */
+  fromPeer?: boolean;
+  /**
+   * The bare command when the message is one (`/profile`), for adapters whose
+   * `text` carries a prefix. Absent means `text` is read as it is.
+   */
+  command?: string;
 }
 
 export interface ChatAdapter {
@@ -29,6 +36,8 @@ export interface ChatAdapter {
   /** Show a typing indicator until the returned function is called. */
   typing(conversationId: string, replyRef: unknown): () => void;
   stop(): Promise<void>;
+  /** Only for adapters with a shared group: post there unprompted, e.g. to announce an action. */
+  groupPost?(text: string): Promise<void>;
   /** Only for adapters whose input can run out: resolves when it has. */
   ended?(): Promise<void>;
 }

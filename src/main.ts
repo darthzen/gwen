@@ -23,7 +23,7 @@ const ADAPTERS: Record<string, (cfg: Config) => ChatAdapter> = {
   cli: (cfg) => new CliAdapter(cfg.ownerName),
   // loadConfig fills cfg.buzz and cfg.telegram whenever that adapter is enabled.
   buzz: (cfg) => new BuzzAdapter(cfg.buzz!, cfg.ownerName),
-  telegram: (cfg) => new TelegramAdapter(cfg.telegram!, cfg.ownerName),
+  telegram: (cfg) => new TelegramAdapter(cfg.telegram!, cfg.ownerName, cfg.agentName),
 };
 
 function createAdapter(name: string, cfg: Config): ChatAdapter {
@@ -54,8 +54,13 @@ async function main(): Promise<void> {
     await adapter.start((message) => {
       // WP-01: /profile is answered here and never reaches Gwen. Intercepting is
       // safe because every adapter filters by owner before the callback runs;
-      // telegram does so in receive() in src/adapters/telegram/adapter.ts.
-      const handled = handleProfileCommand(adapter, message, {
+      // telegram does so in receive() in src/adapters/telegram/adapter.ts. A
+      // peer bot in a Telegram group gets past that filter, so its messages
+      // never run a command; `command` is the bare command when `text` carries
+      // a group prefix.
+      const handled = message.fromPeer
+        ? Promise.resolve(undefined)
+        : handleProfileCommand(adapter, { ...message, text: message.command ?? message.text }, {
         env: process.env,
         dir: cfg.profiles.dir,
         file: cfg.profiles.file,
