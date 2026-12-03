@@ -124,6 +124,21 @@ export interface TelegramConfig {
   token: string;
   /** The one person Gwen answers: a numeric user id, or a username without the @. */
   owner: string;
+  /** The one group chat she takes part in (TELEGRAM_GROUP_ID), or null for private chat only. */
+  groupId: number | null;
+  /** Numeric user ids of peer bots that may speak to her in the group (TELEGRAM_PEERS). */
+  peers: number[];
+  /** Peer messages she answers in a row before the owner must post again (TELEGRAM_PEER_MAX_TURNS). */
+  peerMaxTurns: number;
+  /** Shortest gap between two answers to the same peer (TELEGRAM_PEER_MIN_INTERVAL_MS). */
+  peerMinIntervalMs: number;
+}
+
+/** A Telegram chat or user id: an integer, negative for a group. */
+function telegramId(name: string, raw: string): number {
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value === 0) throw new Error(`${name} must be a numeric Telegram id, got ${JSON.stringify(raw)}`);
+  return value;
 }
 
 export interface Config {
@@ -337,6 +352,10 @@ export function loadConfig(): Config {
       ? {
           token: text('TELEGRAM_BOT_TOKEN'),
           owner: text('TELEGRAM_OWNER').replace(/^@/, '').toLowerCase(),
+          groupId: text('TELEGRAM_GROUP_ID', '') === '' ? null : telegramId('TELEGRAM_GROUP_ID', text('TELEGRAM_GROUP_ID')),
+          peers: list('TELEGRAM_PEERS', '').map((id) => telegramId('TELEGRAM_PEERS', id)),
+          peerMaxTurns: positive('TELEGRAM_PEER_MAX_TURNS', 6),
+          peerMinIntervalMs: number('TELEGRAM_PEER_MIN_INTERVAL_MS', 5_000),
         }
       : null,
   };

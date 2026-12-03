@@ -24,6 +24,7 @@ import { webTools } from './tools/web.js';
 import { ScheduleStore, Scheduler, type Schedule } from './schedule.js';
 import { scheduleTools } from './tools/schedule.js';
 import { handoffTools } from './tools/handoff.js';
+import { groupTools } from './tools/group.js';
 
 // The core. One front-model turn per incoming message:
 //
@@ -503,6 +504,20 @@ export class Gwen {
       }),
       ...(this.memory.enabled ? libraryTools(this.memory) : []),
       ...scheduleTools(this.schedule, target, this.cfg.timeZone),
+      ...this.groupTools(),
     ] as const;
+  }
+
+  /** group_post, when the telegram adapter runs with a group configured. */
+  private groupTools(): ReturnType<typeof groupTools> | readonly [] {
+    const adapter = this.adapters.get('telegram');
+    const groupId = this.cfg.telegram?.groupId;
+    if (!adapter?.groupPost || groupId === null || groupId === undefined) return [];
+    const target: ReplyTarget = { adapter: 'telegram', conversationId: `telegram:${groupId}`, replyRef: { chatId: groupId } };
+    return groupTools(async (text) => {
+      await adapter.groupPost!(text);
+      this.record(target, botSpeaker(this.cfg), text, new Date());
+      this.recent.add(target.conversationId, botSpeaker(this.cfg), text);
+    });
   }
 }
