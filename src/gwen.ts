@@ -368,9 +368,6 @@ export class Gwen {
       maxOutputTokens: this.cfg.front.maxOutputTokens,
       sessionId: target.conversationId.slice(0, 256),
     };
-    // One more request on the same conversation, made the way the SDK makes
-    // the final one of a run that hit a limit: the tools stay in the request
-    // and may not be called.
     // Clockwork: what this turn's model calls spent, posted once at its end.
     // Every front callModel gets its own generation tracker, whose ids are
     // merged here; a turn that failed still records.
@@ -396,6 +393,9 @@ export class Gwen {
     // read: getUsage() never rejects.
     let mainRun: Parameters<typeof finish>[0] | undefined;
     let mainIds: readonly string[] = [];
+    // Whether the main run's usage is already in cw: the try block adds it
+    // after finish; the catch must not add it a second time when it did.
+    let mainUsageAdded = false;
     const mainAt = Date.now();
     // One more request on the same conversation, made the way the SDK makes
     // the final one of a run that hit a limit: the tools stay in the request
@@ -440,6 +440,7 @@ export class Gwen {
       mainIds = t.ids;
       const { text, usage } = await finish(run);
       addCalls(usage, t.ids, Date.now() - mainAt);
+      mainUsageAdded = true;
       Object.assign(record, usage, { modelMs: Date.now() - started, emptyReply: !text || undefined });
 
       if (budget?.handedOff(usage.rounds) && text) {
@@ -465,8 +466,10 @@ export class Gwen {
       record.replyChars = reply.length;
     } catch (e) {
       record.error = errText(e);
-      // A run that died still spent something; getUsage() never rejects.
-      if (mainRun) {
+      // A run that died still spent something; getUsage() never rejects. A
+      // failure after the run finished (a send that rejects) has its usage
+      // already added above and must not count it twice.
+      if (mainRun && !mainUsageAdded) {
         const u = await mainRun.getUsage();
         addCalls(
           { rounds: u.modelCalls, inputTokens: u.inputTokens, cachedTokens: u.cachedTokens, outputTokens: u.outputTokens, cost: u.cost },
