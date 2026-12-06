@@ -25,6 +25,8 @@ interface ClockworkConfig {
   url: string;
   token: string;
   project: string;
+  /** Bound on close()'s flush. Default 15000; not read from env. */
+  closeTimeoutMs?: number;
 }
 
 interface TurnUsage {
@@ -1160,4 +1162,69 @@ test('old_clean_entries_pruned', async () => {
       await cw.close();
     }
   });
+});
+
+// ---- close(): what is still dirty -------------------------------------------
+
+/**
+ * A piped CLI run reaches shutdown() before the setImmediate flush that
+ * record() scheduled has started, so the turn stays dirty in that run's ledger
+ * and is never posted. close() must do that flush itself.
+ */
+test('close_posts_dirty_entries', async () => {
+  const mod = await clockworkModule();
+  const fake = await fakeClockwork();
+  try {
+    await withDir(async (d) => {
+      const cw = makeClockwork(mod, d, fake.url, fetch);
+      try {
+        cw.record(turn({ rounds: 1 }));
+        await cw.close();
+        const complete = fake.requests.find((r) => shaped(r) === 'POST /api/v1/runs/RN1/complete');
+        assert.ok(complete, 'close() posts the complete for the turn record() left dirty');
+        const body = complete!.body as { usage?: { rounds?: unknown } };
+        assert.equal(body.usage?.rounds, 1, 'the posted usage carries the recorded round');
+        assert.ok(
+          fake.requests.some((r) => shaped(r) === 'POST /api/v1/projects/AGENTS/tickets'),
+          'close() posts the ticket',
+        );
+        const onDisk: Array<{ dirty: boolean }> = JSON.parse(readFileSync(join(d, 'clockwork', 'ledger.json'), 'utf8'));
+        assert.equal(onDisk.length, 1, 'one entry on disk');
+        assert.equal(onDisk[0]!.dirty, false, 'the entry is clean on disk after close()');
+      } finally {
+        await cw.close();
+      }
+    });
+  } finally {
+    await fake.close();
+  }
+});
+
+/**
+ * close() is bounded by closeTimeoutMs: a Clockwork whose server never answers
+ * still returns from close(), and the entry stays dirty in the ledger file for
+ * the next process with the same data dir to post.
+ */
+test('close_is_bounded', async () => {
+  const mod = await clockworkModule();
+  const releases: Array<() => void> = [];
+  const fake = await fakeClockwork(
+    () => new Promise<CwReply | undefined>((resolve) => releases.push(() => resolve(undefined))),
+  );
+  try {
+    await withDir(async (d) => {
+      const cw = new mod.Clockwork({ ...cwConfig(fake.url), closeTimeoutMs: 300 }, d, 'Gwen', fetch);
+      cw.record(turn());
+      const started = Date.now();
+      await cw.close();
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed < 2000, `close() resolved in ${elapsed} ms, bounded by 300`);
+      const onDisk: Array<{ dirty: boolean }> = JSON.parse(readFileSync(join(d, 'clockwork', 'ledger.json'), 'utf8'));
+      assert.equal(onDisk.length, 1, 'one entry on disk');
+      assert.equal(onDisk[0]!.dirty, true, 'a flush cut off by the bound leaves its entry dirty in the file');
+    });
+  } finally {
+    for (const release of releases) release();
+    await fake.close();
+  }
 });
