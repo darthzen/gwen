@@ -948,3 +948,99 @@ test('front_turn_records', async () => {
     await fake.close();
   }
 });
+
+// GWEN-RUNS-FIX job C, defect 1: a turn whose send fails must count its main
+// run's usage once, not twice. Built like front_turn_records: one tool call
+// then an answer (two model requests), but the adapter's send rejects on the
+// reply, so the catch in src/gwen.ts runs after the try block already added
+// the usage. Without the fix the recorded entry has rounds 4.
+
+test('send_failure_counted_once', async () => {
+  const mod = await clockworkModule();
+  const { Gwen } = await import('../src/gwen.js');
+  const { mkdtempSync: mkd, rmSync: rm } = await import('node:fs');
+  const fake = await fakeClockwork();
+  const model = await fakeModel((req) =>
+    req.index === 0 ? { calls: [{ name: 'search_history', arguments: { query: 'lines' } }] } : { text: 'There are 12 lines.' },
+  );
+  const dataDir = mkd(join(tmpdir(), 'gwen-cw-sendfail-'));
+  try {
+    const cwConfigValue: ClockworkConfig = { url: fake.url, token: TOKEN, project: 'AGENTS' };
+    const m = { maxSteps: 8, baseUrl: model.url, apiKey: '', requestTimeoutMs: 5000, idleTimeoutMs: 0 };
+    const cfg = {
+      openrouterKey: 'k',
+      front: { ...m, model: 'fake', maxOutputTokens: 512 },
+      history: { maxChars: 120_000, maxResultChars: 20_000 },
+      // Handoffs off: the defect is the double add in the catch, and a resume
+      // would add a third model call on top of it.
+      handoff: { maxResumes: 0, stallNotes: 0, inputTokens: 0, items: 0 },
+      research: { ...m, model: 'fake', timeoutMs: 1000, maxCostUsd: 1 },
+      jev: { model: 'fake', timeoutMs: 1 },
+      memory: {
+        url: 'http://127.0.0.1:9',
+        key: '',
+        banks: { user: 'u', self: 's' },
+        libraryBank: 'l',
+        prefetchTimeoutMs: 1,
+        prefetchMaxTokens: 1,
+      },
+      web: { searxngUrl: 'http://127.0.0.1:9', firecrawlUrl: 'http://127.0.0.1:9' },
+      mcp: { callTimeoutMs: 1000 },
+      sandbox: null,
+      dataDir,
+      profiles: { dir: '', file: join(dataDir, 'model-profile'), drainMs: 1000 },
+      skillsDir: '',
+      persona: 'You are a test.',
+      personaFile: '',
+      hotReload: false,
+      ownerName: 'Owner',
+      agentName: 'Gwen',
+      timeZone: 'UTC',
+      adapters: ['cli'],
+      buzz: null,
+      telegram: null,
+      clockwork: cwConfigValue,
+    } as unknown as Parameters<typeof Gwen>[0];
+    const gwen = new Gwen(cfg);
+    const adapter = {
+      name: 'cli',
+      start: async () => {},
+      // The reply send rejects; the error-path send after it succeeds.
+      send: async (message: string) => {
+        if (message === 'There are 12 lines.') throw new Error('send failed');
+      },
+      typing: () => () => {},
+      stop: async () => {},
+    };
+    gwen.register(adapter as never);
+    try {
+      gwen.deliverScheduled({
+        id: 's1',
+        name: 'count',
+        cron: '* * * * *',
+        prompt: 'Count the lines.',
+        target: { adapter: 'cli', conversationId: 'cli:local', replyRef: null },
+        createdAt: new Date(0).toISOString(),
+      });
+      await gwen.idle();
+      await gwen.stop();
+    } finally {
+      /* the ledger file is what the next block reads */
+    }
+    assert.equal(model.requests.length, 2, 'one tool call then an answer is two model requests');
+    const reader = makeClockwork(mod, dataDir, fake.url, fetch);
+    try {
+      await reader.flush();
+      const complete = fake.requests.find((r) => shaped(r) === 'POST /api/v1/runs/RN1/complete');
+      assert.ok(complete, 'the fake received a complete for the turn');
+      const usage = (complete!.body as { usage: { rounds: number } }).usage;
+      assert.equal(usage.rounds, 2, 'the failed send did not add the main run usage a second time');
+    } finally {
+      await reader.close();
+    }
+  } finally {
+    rm(dataDir, { recursive: true, force: true });
+    await model.close();
+    await fake.close();
+  }
+});
