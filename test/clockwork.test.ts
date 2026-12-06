@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -1103,4 +1103,61 @@ test('record_during_flush_is_not_lost', async () => {
     // open keep-alive sockets and the run never ends.
     await fake.close();
   }
+});
+
+// GWEN-RUNS-FIX job C, defect 3: the ledger grows forever. record() must drop
+// entries that are clean and whose day is more than 35 days before the
+// recorded turn's day; dirty entries are never dropped. The ledger is
+// pre-seeded on disk so the state does not depend on a flush succeeding.
+
+test('old_clean_entries_pruned', async () => {
+  const mod = await clockworkModule();
+  await withDir(async (d) => {
+    const seededDay = (day: string, dirty: boolean): Record<string, unknown> => ({
+      day,
+      adapter: 'telegram',
+      conversationId: 'c1',
+      label: labelOf('Gwen', 'telegram', 'c1', day),
+      model: '@preset/gwen-front',
+      rounds: 2,
+      inputTokens: 1000,
+      cachedTokens: 0,
+      outputTokens: 50,
+      cost: 0.01,
+      durationMs: 1000,
+      generationIds: [],
+      ticketId: 'TK1',
+      runId: 'RN1',
+      dirty,
+      costReported: true,
+      version: 1,
+    });
+    mkdirSync(join(d, 'clockwork'), { recursive: true });
+    writeFileSync(
+      join(d, 'clockwork', 'ledger.json'),
+      JSON.stringify([seededDay('2026-10-01', false), seededDay('2026-10-02', true)]) + '\n',
+    );
+    const cw = makeClockwork(mod, d);
+    try {
+      cw.record(turn({ endedAt: new Date('2026-12-05T12:00:00Z') }));
+      // Asserted synchronously: record() persists before scheduling its flush,
+      // and this Clockwork's fetch reaches nothing, so no dirty entry clears.
+      const days = cw.entries().map((e) => e.day);
+      assert.ok(!days.includes('2026-10-01'), 'the clean entry 35+ days older is dropped');
+      assert.ok(days.includes('2026-10-02'), 'the dirty entry is kept however old it is');
+      assert.ok(days.includes('2026-12-05'), 'the recorded turn has its entry');
+      const onDisk: Array<{ day: string; dirty: boolean }> = JSON.parse(
+        readFileSync(join(d, 'clockwork', 'ledger.json'), 'utf8'),
+      );
+      assert.deepEqual(
+        onDisk.map((e) => e.day).sort(),
+        days.slice().sort(),
+        'the ledger file matches what entries() reports',
+      );
+      assert.ok(!onDisk.some((e) => e.day === '2026-10-01'), 'the file no longer holds the pruned entry');
+      assert.ok(onDisk.find((e) => e.day === '2026-10-02')?.dirty, 'the kept dirty entry is still dirty on disk');
+    } finally {
+      await cw.close();
+    }
+  });
 });
