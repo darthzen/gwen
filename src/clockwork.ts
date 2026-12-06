@@ -67,6 +67,14 @@ export interface LedgerEntry {
   version: number;
 }
 
+/** How far back a clean ledger entry may sit before a later turn prunes it. */
+const PRUNE_DAYS = 35;
+
+/** Whole days between two `YYYY-MM-DD` days (b - a). */
+function dayDiff(a: string, b: string): number {
+  return Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 86_400_000);
+}
+
 const RETRY_MS = 5 * 60_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 /** Clockwork verifies one generation per id; the field is capped to what it accepts. */
@@ -224,6 +232,11 @@ export class Clockwork {
       for (const id of u.generationIds) if (!e.generationIds.includes(id)) e.generationIds.push(id);
       e.version += 1;
       e.dirty = true;
+      // The ledger is rewritten on every turn, so it is pruned here too: an
+      // entry flushed clean and older than PRUNE_DAYS is fully posted and
+      // cannot change again; a dirty one is kept however old it is, so its
+      // totals still reach Clockwork.
+      this.entries_ = this.entries_.filter((x) => x.dirty || dayDiff(x.day, day) <= PRUNE_DAYS);
       this.save();
       if (!this.closed) setImmediate(() => void this.flush());
     } catch (err) {
