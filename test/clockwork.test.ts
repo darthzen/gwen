@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { callModel } from '@openrouter/agent';
 import { loadConfig } from '../src/config.js';
-import { createClient, finish } from '../src/openrouter.js';
+import { createClient, finish, maxSteps } from '../src/openrouter.js';
 import { fakeModel } from './support/fake-model.js';
 
 // GWEN-RUNS-TESTS job A: the tests for Gwen's run recording in Clockwork.
@@ -284,3 +284,568 @@ function assertAuthorized(requests: CwRequest[]): void {
 const shaped = (r: CwRequest): string => `${r.method} ${r.path.split('?')[0]}`;
 
 // ---- Step 1: the file loads -------------------------------------------------
+
+// ---- Config -------------------------------------------------------------------
+
+/** Run `work` with process.env replaced by `env`, then put the real one back (as test/agent-name.test.ts does). */
+function withEnv<T>(env: Record<string, string>, work: () => T): T {
+  const saved = process.env;
+  try {
+    process.env = env as typeof process.env;
+    return work();
+  } finally {
+    process.env = saved;
+  }
+}
+
+/** The minimal env loadConfig requires, plus whatever a test adds. */
+function baseEnv(overrides: Record<string, string> = {}): Record<string, string> {
+  const d = dir();
+  writeFileSync(join(d, 'persona.txt'), 'You are a test.\n');
+  return {
+    GWEN_PERSONA_FILE: join(d, 'persona.txt'),
+    GWEN_DATA_DIR: d,
+    OPENROUTER_API_KEY: 'test-key',
+    GWEN_ADAPTERS: 'cli',
+    ...overrides,
+  };
+}
+
+/** loadConfig over one env, with its persona dir removed afterwards. */
+function configWith(overrides: Record<string, string>): ReturnType<typeof loadConfig> {
+  const env = baseEnv(overrides);
+  try {
+    return withEnv(env, () => loadConfig());
+  } finally {
+    rmSync(env.GWEN_DATA_DIR!, { recursive: true, force: true });
+  }
+}
+
+test('config_disabled_by_default', () => {
+  assert.equal(configWith({}).clockwork, null, 'neither variable set');
+  assert.equal(configWith({ CLOCKWORK_URL: 'https://clockwork.ash4d.com' }).clockwork, null, 'only CLOCKWORK_URL set');
+  assert.equal(configWith({ CLOCKWORK_TOKEN: 't0k' }).clockwork, null, 'only CLOCKWORK_TOKEN set');
+  assert.equal(
+    configWith({ CLOCKWORK_URL: 'https://clockwork.ash4d.com', CLOCKWORK_TOKEN: '' }).clockwork,
+    null,
+    'empty token',
+  );
+  assert.equal(
+    configWith({ CLOCKWORK_URL: 'https://clockwork.ash4d.com', CLOCKWORK_TOKEN: '   ' }).clockwork,
+    null,
+    'a blank token',
+  );
+});
+
+test('config_enabled', () => {
+  const on = { CLOCKWORK_URL: 'https://clockwork.ash4d.com', CLOCKWORK_TOKEN: 't0k' };
+  assert.deepEqual(configWith(on).clockwork, { url: 'https://clockwork.ash4d.com', token: 't0k', project: 'AGENTS' });
+  assert.deepEqual(configWith({ ...on, CLOCKWORK_PROJECT: 'X' }).clockwork, {
+    url: 'https://clockwork.ash4d.com',
+    token: 't0k',
+    project: 'X',
+  });
+});
+
+// ---- Ledger -------------------------------------------------------------------
+
+/**
+ * A fetch that fails at once and never reaches a network. record() schedules a
+ * flush of its own; a ledger test that only accumulates must not have that
+ * flush succeed and clear `dirty` under it. A rejected fetch does exactly what
+ * a refused connection does — the entry stays dirty — without the risk that a
+ * never-settling promise hangs a later close(). It logs a post failure, which
+ * is noise in the output and nothing else.
+ */
+const unreachableFetch = (async (): Promise<Response> => {
+  throw new Error('clockwork ledger test: no server is configured');
+}) as unknown as typeof fetch;
+
+/**
+ * A Clockwork on its own ledger file. With no `url` it is wired to a closed
+ * port and a failing fetch, so record()'s scheduled flush reaches nothing: a
+ * pure-ledger test sees `dirty` stay true and no request.
+ */
+function makeClockwork(mod: ClockworkModule, dataDir: string, url?: string, fetchImpl?: typeof fetch): ClockworkLike {
+  return new mod.Clockwork(cwConfig(url ?? 'http://127.0.0.1:1'), dataDir, 'Gwen', fetchImpl ?? unreachableFetch);
+}
+
+test('same_day_accumulates', async () => {
+  const mod = await clockworkModule();
+  await withDir(async (d) => {
+    const cw = makeClockwork(mod, d);
+    try {
+      cw.record(turn({ endedAt: new Date('2026-12-05T10:00:00Z') }));
+      cw.record(turn({ endedAt: new Date('2026-12-05T23:59:59Z'), generationIds: ['gen-2', 'gen-3'] }));
+      const entries = cw.entries();
+      assert.equal(entries.length, 1, `one entry per (UTC day, adapter, conversation), got ${entries.length}`);
+      const e = entries[0]!;
+      assert.equal(e.day, '2026-12-05');
+      assert.equal(e.adapter, 'telegram');
+      assert.equal(e.conversationId, 'c1');
+      assert.equal(e.model, '@preset/gwen-front');
+      assert.equal(e.rounds, 4);
+      assert.equal(e.inputTokens, 2000);
+      assert.equal(e.cachedTokens, 800);
+      assert.equal(e.outputTokens, 100);
+      assert.ok(Math.abs(e.cost - 0.02) < 1e-9, `cost ${e.cost}`);
+      assert.equal(e.durationMs, 2000);
+      assert.deepEqual(e.generationIds, ['gen-1', 'gen-2', 'gen-3'], 'deduplicated, first-seen order');
+      assert.equal(e.dirty, true);
+      assert.equal(e.ticketId, null);
+      assert.equal(e.runId, null);
+      assert.equal(e.label, labelOf('Gwen', 'telegram', 'c1', '2026-12-05'));
+    } finally {
+      await cw.close();
+    }
+  });
+});
+
+test('utc_day_boundary', async () => {
+  const mod = await clockworkModule();
+  await withDir(async (d) => {
+    const cw = makeClockwork(mod, d);
+    try {
+      cw.record(turn({ endedAt: new Date('2026-12-05T23:59:59Z') }));
+      cw.record(turn({ endedAt: new Date('2026-12-06T00:00:01Z') }));
+      const entries = cw.entries();
+      assert.equal(entries.length, 2);
+      assert.deepEqual(entries.map((e) => e.day).sort(), ['2026-12-05', '2026-12-06']);
+    } finally {
+      await cw.close();
+    }
+  });
+});
+
+test('conversations_separate', async () => {
+  const mod = await clockworkModule();
+  await withDir(async (d) => {
+    const cw = makeClockwork(mod, d);
+    try {
+      cw.record(turn({ conversationId: 'c1' }));
+      cw.record(turn({ conversationId: 'c2' }));
+      const entries = cw.entries();
+      assert.equal(entries.length, 2);
+      assert.deepEqual(entries.map((e) => e.conversationId).sort(), ['c1', 'c2']);
+      assert.notEqual(entries.find((e) => e.conversationId === 'c1')!.label, entries.find((e) => e.conversationId === 'c2')!.label);
+      assert.equal(entries.find((e) => e.conversationId === 'c1')!.label, labelOf('Gwen', 'telegram', 'c1', '2026-12-05'));
+      assert.equal(entries.find((e) => e.conversationId === 'c2')!.label, labelOf('Gwen', 'telegram', 'c2', '2026-12-05'));
+    } finally {
+      await cw.close();
+    }
+  });
+});
+
+test('ledger_survives_restart', async () => {
+  const mod = await clockworkModule();
+  const fake = await fakeClockwork();
+  try {
+    await withDir(async (d) => {
+      const first = makeClockwork(mod, d, fake.url, fetch);
+      first.record(turn());
+      await first.flush();
+      await first.close();
+      const mark = fake.requests.length;
+      // A new process on the same data dir: the ledger comes from ledger.json.
+      const second = makeClockwork(mod, d, fake.url, fetch);
+      try {
+        const restored = second.entries();
+        assert.equal(restored.length, 1, 'the ledger is read back from ledger.json');
+        const e = restored[0]!;
+        assert.equal(e.ticketId, 'TK1');
+        assert.equal(e.runId, 'RN1');
+        assert.equal(e.dirty, false);
+        second.record(turn({ endedAt: new Date('2026-12-05T13:00:00Z') }));
+        await second.flush();
+        assert.deepEqual(fake.since(mark).map(shaped), ['GET /api/v1/runs/RN1', 'POST /api/v1/runs/RN1/usage']);
+      } finally {
+        await second.close();
+      }
+    });
+  } finally {
+    // An assertion that throws must not leave the fake listening.
+    await fake.close();
+  }
+});
+
+// ---- First flush --------------------------------------------------------------
+
+test('first_flush_sequence', async () => {
+  const mod = await clockworkModule();
+  const fake = await fakeClockwork();
+  await withDir(async (d) => {
+    try {
+      const cw = makeClockwork(mod, d, fake.url, fetch);
+      try {
+        cw.record(turn());
+        await cw.flush();
+        const label = labelOf('Gwen', 'telegram', 'c1', '2026-12-05');
+        assert.deepEqual(
+          fake.requests.map((r) => `${r.method} ${r.path}`),
+          [
+            'GET /api/v1/auth/me',
+            `GET /api/v1/tickets?project_id=AGENTS&label=${label}&limit=100`,
+            'POST /api/v1/projects/AGENTS/tickets',
+            'GET /api/v1/tickets/TK1',
+            'POST /api/v1/tickets/TK1/claim',
+            'GET /api/v1/runs/RN1',
+            'POST /api/v1/runs/RN1/complete',
+          ],
+        );
+        assertAuthorized(fake.requests);
+        const posted = fake.requests.find((r) => shaped(r) === 'POST /api/v1/projects/AGENTS/tickets')!;
+        assert.deepEqual(posted.body, ticketBody({ conversationId: 'c1', adapter: 'telegram', day: '2026-12-05', label }));
+        const complete = fake.requests.find((r) => shaped(r) === 'POST /api/v1/runs/RN1/complete')!;
+        assert.deepEqual(complete.body, {
+          result_summary: '2 model calls',
+          usage: usageOf({
+            model: '@preset/gwen-front',
+            inputTokens: 1000,
+            cachedTokens: 400,
+            outputTokens: 50,
+            durationMs: 1000,
+            rounds: 2,
+            cost: 0.01,
+            generationIds: ['gen-1', 'gen-2'],
+          }),
+        });
+        assert.equal(cw.entries()[0]!.dirty, false);
+      } finally {
+        await cw.close();
+      }
+    } finally {
+      await fake.close();
+    }
+  });
+});
+
+test('second_flush_posts_usage', async () => {
+  const mod = await clockworkModule();
+  const fake = await fakeClockwork();
+  await withDir(async (d) => {
+    try {
+      const cw = makeClockwork(mod, d, fake.url, fetch);
+      try {
+        cw.record(turn());
+        await cw.flush();
+        const mark = fake.requests.length;
+        cw.record(turn({ endedAt: new Date('2026-12-05T13:00:00Z'), generationIds: ['gen-2', 'gen-3'] }));
+        await cw.flush();
+        const next = fake.since(mark);
+        assert.deepEqual(next.map(shaped), ['GET /api/v1/runs/RN1', 'POST /api/v1/runs/RN1/usage']);
+        assertAuthorized(next);
+        const usage = (next[1]!.body as { usage: Record<string, unknown> }).usage;
+        assert.deepEqual(usage.tokens, { input: 1200, output: 100, cache_read: 800 }, 'the new totals, not the turn\'s');
+        assert.equal(usage.rounds, 4);
+        assert.equal(usage.latency_ms, 2000);
+        assert.deepEqual(usage.generation_ids, ['gen-1', 'gen-2', 'gen-3']);
+        assert.equal(
+          fake.requests.filter((r) => shaped(r) === 'GET /api/v1/auth/me').length,
+          1,
+          'the own agent id is fetched once per process',
+        );
+        assert.equal(cw.entries()[0]!.dirty, false);
+      } finally {
+        await cw.close();
+      }
+    } finally {
+      await fake.close();
+    }
+  });
+});
+
+test('nothing_dirty_nothing_sent', async () => {
+  const mod = await clockworkModule();
+  const fake = await fakeClockwork();
+  await withDir(async (d) => {
+    try {
+      const cw = makeClockwork(mod, d, fake.url, fetch);
+      try {
+        await cw.flush();
+        assert.deepEqual(fake.requests, [], 'a flush with no dirty entry sends nothing');
+      } finally {
+        await cw.close();
+      }
+    } finally {
+      await fake.close();
+    }
+  });
+});
+
+test('existing_ticket_reused', async () => {
+  const mod = await clockworkModule();
+  const label = labelOf('Gwen', 'telegram', 'c1', '2026-12-05');
+  const fake = await fakeClockwork((req) => {
+    const path = req.path.split('?')[0] ?? '';
+    if (req.method === 'GET' && path === '/api/v1/tickets') return { body: { items: [{ id: 'TK9' }] } };
+    if (req.method === 'GET' && path === '/api/v1/tickets/TK9') {
+      return { body: { id: 'TK9', runs: [{ id: 'RN8', agent_id: 'OTHER' }, { id: 'RN9', agent_id: 'AG1' }] } };
+    }
+    return undefined;
+  });
+  await withDir(async (d) => {
+    try {
+      const cw = makeClockwork(mod, d, fake.url, fetch);
+      try {
+        cw.record(turn());
+        await cw.flush();
+        assert.deepEqual(
+          fake.requests.map((r) => `${r.method} ${r.path}`),
+          [
+            'GET /api/v1/auth/me',
+            `GET /api/v1/tickets?project_id=AGENTS&label=${label}&limit=100`,
+            'GET /api/v1/tickets/TK9',
+            'GET /api/v1/runs/RN9',
+            'POST /api/v1/runs/RN9/complete',
+          ],
+          'no ticket POST and no claim: the existing ticket and this agent\'s last run are reused',
+        );
+        assert.equal(cw.entries()[0]!.ticketId, 'TK9');
+        assert.equal(cw.entries()[0]!.runId, 'RN9');
+        assert.equal(cw.entries()[0]!.dirty, false);
+      } finally {
+        await cw.close();
+      }
+    } finally {
+      await fake.close();
+    }
+  });
+});
+
+test('no_cost_no_ids', async () => {
+  const mod = await clockworkModule();
+  const fake = await fakeClockwork();
+  await withDir(async (d) => {
+    try {
+      const cw = makeClockwork(mod, d, fake.url, fetch);
+      try {
+        cw.record(turn({ cost: undefined, generationIds: [] }));
+        await cw.flush();
+        const complete = fake.requests.find((r) => shaped(r) === 'POST /api/v1/runs/RN1/complete')!;
+        const usage = (complete.body as { usage: Record<string, unknown> }).usage;
+        assert.equal('cost_reported_usd' in usage, false, `usage carries ${JSON.stringify(usage)}`);
+        assert.equal('generation_ids' in usage, false, `usage carries ${JSON.stringify(usage)}`);
+      } finally {
+        await cw.close();
+      }
+    } finally {
+      await fake.close();
+    }
+  });
+});
+
+test('ids_capped_at_500', async () => {
+  const mod = await clockworkModule();
+  const fake = await fakeClockwork();
+  await withDir(async (d) => {
+    try {
+      const cw = makeClockwork(mod, d, fake.url, fetch);
+      try {
+        const ids = Array.from({ length: 600 }, (_unused, i) => `gen-${i}`);
+        cw.record(turn({ generationIds: ids }));
+        await cw.flush();
+        const complete = fake.requests.find((r) => shaped(r) === 'POST /api/v1/runs/RN1/complete')!;
+        const posted = (complete.body as { usage: { generation_ids: string[] } }).usage.generation_ids;
+        assert.equal(posted.length, 500);
+        assert.deepEqual(posted, ids.slice(0, 500));
+      } finally {
+        await cw.close();
+      }
+    } finally {
+      await fake.close();
+    }
+  });
+});
+
+test('tokens_never_negative', async () => {
+  const mod = await clockworkModule();
+  const fake = await fakeClockwork();
+  await withDir(async (d) => {
+    try {
+      const cw = makeClockwork(mod, d, fake.url, fetch);
+      try {
+        cw.record(turn({ inputTokens: 300, cachedTokens: 400 }));
+        await cw.flush();
+        const complete = fake.requests.find((r) => shaped(r) === 'POST /api/v1/runs/RN1/complete')!;
+        const usage = (complete.body as { usage: { tokens: { input: number; cache_read: number } } }).usage.tokens;
+        assert.equal(usage.input, 0, 'input never goes below zero');
+        assert.equal(usage.cache_read, 400);
+      } finally {
+        await cw.close();
+      }
+    } finally {
+      await fake.close();
+    }
+  });
+});
+
+// ---- Failures -----------------------------------------------------------------
+
+test('clockwork_down', async () => {
+  const mod = await clockworkModule();
+  const label = labelOf('Gwen', 'telegram', 'c1', '2026-12-05');
+  // The ticket POST fails, everything else answers as default.
+  let fake = await fakeClockwork((req) =>
+    req.method === 'POST' && /^\/api\/v1\/projects\/[^/]+\/tickets$/.test(req.path.split('?')[0] ?? '')
+      ? { status: 503, body: { error: 'unavailable' } }
+      : undefined,
+  );
+  await withDir(async (d) => {
+    try {
+      const cw = makeClockwork(mod, d, fake.url, fetch);
+      try {
+        cw.record(turn());
+        await cw.flush();
+        const e = cw.entries()[0]!;
+        assert.equal(e.dirty, true, 'a failed entry stays dirty');
+        assert.equal(e.ticketId, null, 'nothing was saved for a ticket that never arrived');
+        assert.equal(e.runId, null);
+        // The fake recovers.
+        await fake.setScript(() => undefined);
+        const mark = fake.requests.length;
+        await cw.flush();
+        assert.deepEqual(
+          fake.since(mark).map((r) => `${r.method} ${r.path}`),
+          [
+            `GET /api/v1/tickets?project_id=AGENTS&label=${label}&limit=100`,
+            'POST /api/v1/projects/AGENTS/tickets',
+            'GET /api/v1/tickets/TK1',
+            'POST /api/v1/tickets/TK1/claim',
+            'GET /api/v1/runs/RN1',
+            'POST /api/v1/runs/RN1/complete',
+          ],
+          'the retry completes the sequence it never started',
+        );
+        assert.equal(cw.entries()[0]!.dirty, false);
+        assert.equal(cw.entries()[0]!.ticketId, 'TK1');
+      } finally {
+        await cw.close();
+      }
+    } finally {
+      await fake.close();
+    }
+  });
+});
+
+test('connection_refused', async () => {
+  const mod = await clockworkModule();
+  // A port nobody listens on: opened, taken, closed.
+  const gone = await fakeClockwork();
+  const deadUrl = gone.url;
+  await gone.close();
+  await withDir(async (d) => {
+    const cw = makeClockwork(mod, d, deadUrl, fetch);
+    try {
+      cw.record(turn());
+      await cw.flush();
+      const e = cw.entries()[0]!;
+      assert.equal(e.dirty, true, 'a network error leaves the entry dirty');
+      assert.equal(e.ticketId, null);
+    } finally {
+      await cw.close();
+    }
+  });
+});
+
+test('one_bad_entry_does_not_block_others', async () => {
+  const mod = await clockworkModule();
+  const labelA = labelOf('Gwen', 'telegram', 'ca', '2026-12-05');
+  const labelB = labelOf('Gwen', 'telegram', 'cb', '2026-12-05');
+  // Every request that names the first entry's label or ticket fails.
+  const fake = await fakeClockwork((req) => {
+    const namesA = req.path.includes(labelA) || JSON.stringify(req.body ?? '').includes(labelA);
+    return namesA ? { status: 500, body: { error: 'no' } } : undefined;
+  });
+  await withDir(async (d) => {
+    try {
+      const cw = makeClockwork(mod, d, fake.url, fetch);
+      try {
+        cw.record(turn({ conversationId: 'ca' }));
+        cw.record(turn({ conversationId: 'cb' }));
+        await cw.flush();
+        const byConv = Object.fromEntries(cw.entries().map((e) => [e.conversationId, e]));
+        assert.equal(byConv['ca']!.dirty, true, 'the bad entry stays dirty');
+        assert.equal(byConv['ca']!.ticketId, null);
+        assert.equal(byConv['cb']!.dirty, false, 'the other entry still completes');
+        assert.equal(byConv['cb']!.ticketId, 'TK1');
+        assert.equal(byConv['cb']!.runId, 'RN1');
+        assert.ok(
+          fake.requests.some((r) => r.path.includes(labelB) || JSON.stringify(r.body ?? '').includes(labelB)),
+          'requests for the good entry were made',
+        );
+        assert.ok(
+          fake.requests.some((r) => shaped(r) === 'POST /api/v1/runs/RN1/complete'),
+          'the good entry reached a complete',
+        );
+      } finally {
+        await cw.close();
+      }
+    } finally {
+      await fake.close();
+    }
+  });
+});
+
+// ---- Tracker ------------------------------------------------------------------
+
+test('tracker_collects_ids', async () => {
+  const { generationTracker } = await clockworkModule();
+  const t = generationTracker(false);
+  t.onTurnEnd({}, { id: 'gen-a' });
+  t.onTurnEnd({}, { id: 'gen-b' });
+  t.onTurnEnd({}, {});
+  assert.deepEqual(t.ids, ['gen-a', 'gen-b'], 'a response with no id collects nothing');
+});
+
+test('tracker_self_hosted', async () => {
+  const { generationTracker } = await clockworkModule();
+  const t = generationTracker(true);
+  t.onTurnEnd({}, { id: 'gen-a' });
+  t.onTurnEnd({}, { id: 'gen-b' });
+  assert.deepEqual(t.ids, [], 'a self-hosted model has no OpenRouter generation ids');
+});
+
+// BRIEF DEFECT, reported rather than silently adjusted. The brief says
+// onTurnEnd is called "once per model request (2)" for a tool call then a text
+// reply. In @openrouter/agent 1.2.2 it fires once per TOOL ROUND: the first
+// request of a round never fires it, and a round that ends in text fires
+// nothing. Measured against the fake model below: 2 model requests, onTurnEnd
+// called once, carrying the second response's id. So the tracker sees every
+// response except a turn's first one. The assertion here is what the SDK
+// actually does, so the test fails only if job B wires the tracker wrong.
+test('tracker_with_callModel', async () => {
+  const { generationTracker } = await clockworkModule();
+  const { tool } = await import('@openrouter/agent');
+  const { z } = await import('zod');
+  const noop = tool({ name: 'noop', inputSchema: z.object({}), execute: async () => ({ ok: true }) });
+  const model = await fakeModel((req) =>
+    req.index === 0 ? { calls: [{ name: 'noop', arguments: {} }] } : { text: 'done' },
+  );
+  try {
+    const t = generationTracker(false);
+    let seen = 0;
+    const counted = (context: unknown, response: { id?: string }) => {
+      seen++;
+      t.onTurnEnd(context, response);
+    };
+    const client = createClient(
+      'k',
+      { model: 'fake', maxSteps: 8, baseUrl: model.url, apiKey: '', requestTimeoutMs: 90_000, idleTimeoutMs: 0 },
+      { strategy: 'none' } as never,
+    );
+    const run = callModel(client, {
+      model: 'fake',
+      input: 'hi',
+      tools: [noop],
+      stopWhen: maxSteps(8),
+      onTurnEnd: counted,
+    });
+    const { text } = await finish(run);
+    assert.equal(text, 'done');
+    assert.equal(model.requests.length, 2, 'a tool call then a text reply is two model requests');
+    assert.equal(seen, 1, 'onTurnEnd fired once per tool round, not once per model request');
+    assert.deepEqual(t.ids, model.requests.slice(1).map((r) => `resp_${r.index}`), 'the tracker holds the ids it was given');
+  } finally {
+    await model.close();
+  }
+});
