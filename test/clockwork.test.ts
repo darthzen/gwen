@@ -159,8 +159,10 @@ interface CwReply {
   body?: unknown;
 }
 
-/** Decide, per request, how the fake answers; undefined falls back to the default script. */
-type CwScript = (req: CwRequest) => CwReply | undefined;
+/** Decide, per request, how the fake answers; undefined falls back to the default
+ * script. A promise is awaited first, so a script can hold one response open
+ * until the test releases it. */
+type CwScript = (req: CwRequest) => CwReply | undefined | Promise<CwReply | undefined>;
 
 interface FakeClockwork {
   /** The base address for ClockworkConfig.url: no trailing /api/v1. */
@@ -196,9 +198,16 @@ async function fakeClockwork(script: CwScript = () => undefined): Promise<FakeCl
         body: raw === '' ? undefined : JSON.parse(raw),
       };
       requests.push(request);
-      const reply = current(request) ?? defaultReply(request, completedRuns);
-      res.writeHead(reply.status ?? 200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(reply.body ?? {}));
+      void Promise.resolve(current(request)).then((chosen) => {
+        const reply = chosen ?? defaultReply(request, completedRuns);
+        // A complete answered by a test's script, not the default one, still
+        // moves the run to completed.
+        const path = request.path.split('?')[0] ?? '';
+        const done = /^\/api\/v1\/runs\/([^/]+)\/complete$/.exec(path);
+        if (request.method === 'POST' && done?.[1] && (reply.status ?? 200) < 300) completedRuns.add(done[1]);
+        res.writeHead(reply.status ?? 200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(reply.body ?? {}));
+      });
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -1042,6 +1051,56 @@ test('send_failure_counted_once', async () => {
   } finally {
     rm(dataDir, { recursive: true, force: true });
     await model.close();
+    await fake.close();
+  }
+});
+
+// GWEN-RUNS-FIX job C, defect 2: a record() that lands while a flushEntry's
+// POST is in flight adds to the totals and sets dirty, and the finishing flush
+// used to clear dirty anyway, so those totals waited on a later turn of the
+// same conversation and day that may never come. The fake holds the complete
+// response open; the second turn is recorded while it is held; after release
+// and one more flush, the last POST /runs/RN1/usage carries rounds 4.
+
+/** Yield until `pred` holds: waiting on the fake's requests without a timer. */
+async function until(pred: () => boolean): Promise<void> {
+  while (!pred()) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+test('record_during_flush_is_not_lost', async () => {
+  const mod = await clockworkModule();
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const fake = await fakeClockwork((req) =>
+    shaped(req) === 'POST /api/v1/runs/RN1/complete' ? held.then(() => undefined) : undefined,
+  );
+  try {
+  await withDir(async (d) => {
+    const cw = makeClockwork(mod, d, fake.url, fetch);
+    try {
+      cw.record(turn({ endedAt: new Date('2026-12-05T10:00:00Z') }));
+      const mark = fake.requests.length;
+      await until(() => fake.requests.some((r) => shaped(r) === 'POST /api/v1/runs/RN1/complete'));
+      // The flush is parked on the held POST. A second turn of the same entry lands now.
+      cw.record(turn({ endedAt: new Date('2026-12-05T11:00:00Z') }));
+      release();
+      await cw.flush();
+      // Either the entry is still dirty, or the in-flight drive has already
+      // posted the new totals; both are settled by one more flush.
+      await cw.flush();
+      const usages = fake.requests
+        .slice(mark)
+        .filter((r) => shaped(r) === 'POST /api/v1/runs/RN1/usage');
+      assert.ok(usages.length > 0, 'the totals recorded during the flush were posted');
+      const last = usages[usages.length - 1]!.body as { usage: { rounds: number } };
+      assert.equal(last.usage.rounds, 4, 'the usage post carries both turns');
+    } finally {
+      await cw.close();
+    }
+  });
+  } finally {
+    // An assert below must still take the fake down, or the process keeps its
+    // open keep-alive sockets and the run never ends.
     await fake.close();
   }
 });
