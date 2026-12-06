@@ -1,0 +1,404 @@
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { HooksManager } from '@openrouter/agent';
+import { log, errText } from './log.js';
+
+// Run recording in Clockwork.
+//
+// Gwen posts the usage of every model call she makes to Clockwork, so the
+// OpenRouter bill is attributed to her instead of showing up unattributed. One
+// `chat` ticket per agent, conversation and UTC day; the totals of that day
+// accumulate on one run there.
+//
+// Nothing here may hold up a reply: record() is synchronous and only writes a
+// local ledger, the flush that talks to Clockwork runs on its own, and every
+// failure leaves the entry dirty for the next flush. Clockwork being down costs
+// a delay in the accounting, never a delay in an answer.
+
+export interface ClockworkConfig {
+  /** Base address, no trailing /api/v1. */
+  url: string;
+  /** The agent's bearer token. */
+  token: string;
+  /** The project the tickets live in. */
+  project: string;
+}
+
+/** What one turn of one model cost. */
+export interface TurnUsage {
+  conversationId: string;
+  /** As on ReplyTarget. */
+  adapter: string;
+  /** ModelConfig.model as sent, e.g. `@preset/gwen-front`. */
+  model: string;
+  endedAt: Date;
+  durationMs: number;
+  rounds: number;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  cost?: number;
+  /** Response ids of this turn's model calls; [] for a self-hosted model. */
+  generationIds: string[];
+}
+
+/** One (UTC day, adapter, conversation) of accumulation. */
+export interface LedgerEntry {
+  day: string;
+  adapter: string;
+  conversationId: string;
+  label: string;
+  model: string;
+  rounds: number;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  cost: number;
+  durationMs: number;
+  generationIds: string[];
+  ticketId: string | null;
+  runId: string | null;
+  dirty: boolean;
+  /** Whether any turn of this entry reported a cost: `cost_reported_usd` is omitted when none did. */
+  costReported: boolean;
+  /** Bumped by every record() on this entry: a flush that spans a bump must not
+   * clear dirty, or the new totals wait for a later turn that may never come. */
+  version: number;
+}
+
+/** How far back a clean ledger entry may sit before a later turn prunes it. */
+const PRUNE_DAYS = 35;
+
+/** Whole days between two `YYYY-MM-DD` days (b - a). */
+function dayDiff(a: string, b: string): number {
+  return Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 86_400_000);
+}
+
+const RETRY_MS = 5 * 60_000;
+const REQUEST_TIMEOUT_MS = 10_000;
+/** Clockwork verifies one generation per id; the field is capped to what it accepts. */
+const MAX_IDS = 500;
+
+/** `cv-` + the first 16 hex chars of sha256 of the four parts joined by `|`. */
+export function labelFor(agentName: string, adapter: string, conversationId: string, day: string): string {
+  return 'cv-' + createHash('sha256').update(`${agentName}|${adapter}|${conversationId}|${day}`).digest('hex').slice(0, 16);
+}
+
+/** The usage object of Clockwork spec 8.1, for one ledger entry's totals. */
+function usageOf(e: LedgerEntry): Record<string, unknown> {
+  const ids = e.generationIds.slice(0, MAX_IDS);
+  return {
+    model_requested: e.model,
+    tokens: { input: Math.max(0, e.inputTokens - e.cachedTokens), output: e.outputTokens, cache_read: e.cachedTokens },
+    latency_ms: e.durationMs,
+    rounds: e.rounds,
+    ...(e.costReported ? { cost_reported_usd: e.cost } : {}),
+    ...(ids.length === 0 ? {} : { generation_ids: ids }),
+  };
+}
+
+/** The ticket body of the brief, for one entry. */
+function ticketBody(e: LedgerEntry, agentName: string, ownId: string): Record<string, unknown> {
+  return {
+    title: `${agentName} ${e.adapter}:${e.conversationId} ${e.day}`,
+    acceptance_criteria: 'Usage of this conversation on this UTC day is recorded.',
+    type: 'chat',
+    requires_verdict: false,
+    assignee_agent_id: ownId,
+    labels: [agentName.toLowerCase(), 'chat', e.label],
+    metadata: { agent: agentName, adapter: e.adapter, conversation_id: e.conversationId, day: e.day },
+  };
+}
+
+const isEntry = (v: unknown): v is LedgerEntry =>
+  typeof v === 'object' &&
+  v !== null &&
+  typeof (v as LedgerEntry).label === 'string' &&
+  typeof (v as LedgerEntry).day === 'string' &&
+  typeof (v as LedgerEntry).rounds === 'number' &&
+  Array.isArray((v as LedgerEntry).generationIds);
+
+export class Clockwork {
+  private readonly ledgerPath: string;
+  private entries_: LedgerEntry[] = [];
+  /** The own agent id, fetched once per process for one url and token. */
+  private ownId: Promise<string> | null = null;
+  private inFlight: Promise<void> | null = null;
+  private wantFlush = false;
+  private timer: NodeJS.Timeout | null = null;
+  private closed = false;
+  private tmpSeq = 0;
+  private ledgerLogged = false;
+
+  constructor(
+    private readonly cfg: ClockworkConfig,
+    dataDir: string,
+    private readonly agentName: string,
+    private readonly fetchImpl: typeof fetch = fetch,
+  ) {
+    this.ledgerPath = join(dataDir, 'clockwork', 'ledger.json');
+    this.entries_ = this.readLedger();
+    this.timer = setInterval(() => void this.flush(), RETRY_MS);
+    this.timer.unref();
+  }
+
+  // ---- the ledger file ------------------------------------------------------
+
+  /** A corrupt or missing file starts an empty ledger, and says so once. */
+  private readLedger(): LedgerEntry[] {
+    let raw: string;
+    try {
+      raw = readFileSync(this.ledgerPath, 'utf8');
+    } catch {
+      if (!this.ledgerLogged) {
+        this.ledgerLogged = true;
+        log.info('clockwork: ledger starts empty', { file: this.ledgerPath });
+      }
+      return [];
+    }
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed) || !parsed.every(isEntry)) throw new Error('not a ledger');
+      const loaded = parsed as LedgerEntry[];
+      // A ledger written before `version` existed loads with it at 0.
+      for (const e of loaded) if (typeof e.version !== 'number') e.version = 0;
+      return loaded;
+    } catch {
+      if (!this.ledgerLogged) {
+        this.ledgerLogged = true;
+        log.warn('clockwork: ledger is corrupt, starting empty', { file: this.ledgerPath });
+      }
+      return [];
+    }
+  }
+
+  /** Write-to-temp then rename, so a crash mid-write never leaves a half file. */
+  private save(): void {
+    try {
+      mkdirSync(join(this.ledgerPath, '..'), { recursive: true });
+      this.tmpSeq += 1;
+      const tmp = `${this.ledgerPath}.${process.pid}.${this.tmpSeq}.tmp`;
+      writeFileSync(tmp, JSON.stringify(this.entries_, null, 1) + '\n');
+      renameSync(tmp, this.ledgerPath);
+    } catch (e) {
+      log.error('clockwork: ledger write failed', { error: errText(e) });
+    }
+  }
+
+  // ---- record ---------------------------------------------------------------
+
+  /**
+   * Add one turn to the ledger, persist it and schedule a flush. Synchronous
+   * and never throws: a turn's reply never waits for Clockwork.
+   */
+  record(u: TurnUsage): void {
+    try {
+      const day = u.endedAt.toISOString().slice(0, 10);
+      const label = labelFor(this.agentName, u.adapter, u.conversationId, day);
+      let e = this.entries_.find((x) => x.day === day && x.adapter === u.adapter && x.conversationId === u.conversationId);
+      if (!e) {
+        e = {
+          day,
+          adapter: u.adapter,
+          conversationId: u.conversationId,
+          label,
+          model: u.model,
+          rounds: 0,
+          inputTokens: 0,
+          cachedTokens: 0,
+          outputTokens: 0,
+          cost: 0,
+          durationMs: 0,
+          generationIds: [],
+          ticketId: null,
+          runId: null,
+          dirty: false,
+          costReported: false,
+          version: 0,
+        };
+        this.entries_.push(e);
+      }
+      e.model = u.model;
+      e.rounds += u.rounds;
+      e.inputTokens += u.inputTokens;
+      e.cachedTokens += u.cachedTokens;
+      e.outputTokens += u.outputTokens;
+      e.durationMs += u.durationMs;
+      if (u.cost !== undefined) {
+        e.cost += u.cost;
+        e.costReported = true;
+      }
+      for (const id of u.generationIds) if (!e.generationIds.includes(id)) e.generationIds.push(id);
+      e.version += 1;
+      e.dirty = true;
+      // The ledger is rewritten on every turn, so it is pruned here too: an
+      // entry flushed clean and older than PRUNE_DAYS is fully posted and
+      // cannot change again; a dirty one is kept however old it is, so its
+      // totals still reach Clockwork.
+      this.entries_ = this.entries_.filter((x) => x.dirty || dayDiff(x.day, day) <= PRUNE_DAYS);
+      this.save();
+      if (!this.closed) setImmediate(() => void this.flush());
+    } catch (err) {
+      log.error('clockwork: post failed', { label: 'record', error: errText(err) });
+    }
+  }
+
+  // ---- flush ----------------------------------------------------------------
+
+  entries(): LedgerEntry[] {
+    return this.entries_;
+  }
+
+  /** Post every dirty entry. One flush at a time; one asked for during a flush runs once more after it. */
+  flush(): Promise<void> {
+    this.wantFlush = true;
+    if (this.inFlight) return this.inFlight;
+    this.inFlight = this.drive().finally(() => {
+      this.inFlight = null;
+    });
+    return this.inFlight;
+  }
+
+  private async drive(): Promise<void> {
+    while (this.wantFlush) {
+      this.wantFlush = false;
+      for (const e of this.entries_.filter((x) => x.dirty)) {
+        try {
+          await this.flushEntry(e);
+        } catch (err) {
+          log.error('clockwork: post failed', { label: e.label, error: errText(err) });
+        }
+      }
+    }
+  }
+
+  /** The own agent id, once per process for this url and token. */
+  private agentId(): Promise<string> {
+    if (!this.ownId) {
+      this.ownId = this.request('GET', '/auth/me').then((body) => {
+        const id = (body as { agent?: { id?: string } }).agent?.id;
+        if (typeof id !== 'string' || id === '') throw new Error('auth/me returned no agent id');
+        return id;
+      });
+      // A failed lookup must not poison the cache for the whole process.
+      this.ownId.catch(() => {
+        this.ownId = null;
+      });
+    }
+    return this.ownId;
+  }
+
+  private async flushEntry(e: LedgerEntry): Promise<void> {
+    // The own agent id is only needed to name a ticket's assignee and to pick
+    // this agent's run out of a ticket's runs; an entry that already has both a
+    // ticket and a run posts usage without asking who it is.
+    let ownId: string | null = null;
+
+    if (e.ticketId === null) {
+      ownId = await this.agentId();
+      const found = (await this.request('GET', `/tickets?project_id=${encodeURIComponent(this.cfg.project)}&label=${encodeURIComponent(e.label)}&limit=100`)) as {
+        items?: Array<{ id?: unknown }>;
+      };
+      const first = found.items?.find((i) => typeof i.id === 'string');
+      e.ticketId = first ? (first.id as string) : null;
+      if (e.ticketId === null) {
+        const created = (await this.request('POST', `/projects/${encodeURIComponent(this.cfg.project)}/tickets`, ticketBody(e, this.agentName, ownId))) as {
+          id?: unknown;
+        };
+        if (typeof created.id !== 'string' || created.id === '') throw new Error('ticket create returned no id');
+        e.ticketId = created.id;
+      }
+      this.save();
+    }
+
+    if (e.runId === null) {
+      if (ownId === null) ownId = await this.agentId();
+      const ticket = (await this.request('GET', `/tickets/${encodeURIComponent(e.ticketId)}`)) as {
+        runs?: Array<{ id?: unknown; agent_id?: unknown }>;
+      };
+      const mine = (ticket.runs ?? []).filter((r) => r.agent_id === ownId && typeof r.id === 'string');
+      const last = mine[mine.length - 1];
+      if (last) {
+        e.runId = last.id as string;
+      } else {
+        const claimed = (await this.request('POST', `/tickets/${encodeURIComponent(e.ticketId)}/claim`, {})) as {
+          run?: { id?: unknown };
+        };
+        const id = claimed.run?.id;
+        if (typeof id !== 'string' || id === '') throw new Error('claim returned no run id');
+        e.runId = id;
+      }
+      this.save();
+    }
+
+    const run = (await this.request('GET', `/runs/${encodeURIComponent(e.runId)}`)) as { state?: unknown };
+    // Totals recorded while the POST below is in flight bump the version: the
+    // post that returns carries this snapshot, so the entry stays dirty and
+    // drive() posts the newer totals after it.
+    const versionBeforePost = e.version;
+    const usage = usageOf(e);
+    const path =
+      run.state === 'running'
+        ? `/runs/${encodeURIComponent(e.runId)}/complete`
+        : `/runs/${encodeURIComponent(e.runId)}/usage`;
+    const body = run.state === 'running' ? { result_summary: `${e.rounds} model calls`, usage } : { usage };
+    await this.request('POST', path, body);
+
+    if (e.version === versionBeforePost) e.dirty = false;
+    this.save();
+    log.info('clockwork: recorded', { label: e.label, ticketId: e.ticketId, runId: e.runId, rounds: e.rounds });
+  }
+
+  private async request(method: 'GET' | 'POST', path: string, body?: unknown): Promise<unknown> {
+    const res = await this.fetchImpl(`${this.cfg.url}/api/v1${path}`, {
+      method,
+      headers: { authorization: `Bearer ${this.cfg.token}`, 'content-type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    const text = await res.text();
+    let parsed: unknown = {};
+    if (text !== '') {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = {};
+      }
+    }
+    if (!res.ok) throw new Error(`${method} ${path} returned ${res.status}`);
+    return parsed;
+  }
+
+  /** Clear the retry timer and wait for an in-flight flush. */
+  async close(): Promise<void> {
+    this.closed = true;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (this.inFlight) await this.inFlight;
+  }
+}
+
+/**
+ * Collects the response id of every model call. `selfHosted` true: collects
+ * nothing, because a self-hosted server sends no OpenRouter generation id.
+ * Pass `hooks` to callModel; the SDK emits PostModelCall once per model call.
+ */
+export function generationTracker(selfHosted: boolean): {
+  hooks: HooksManager;
+  ids: string[];
+  add(id: string | undefined): void;
+} {
+  const ids: string[] = [];
+  const add = (id: string | undefined): void => {
+    if (selfHosted) return;
+    if (id === undefined || id === '') return;
+    if (ids.includes(id)) return;
+    ids.push(id);
+  };
+  const hooks = new HooksManager();
+  hooks.on('PostModelCall', { handler: (payload) => add(payload.responseId) });
+  return { hooks, ids, add };
+}

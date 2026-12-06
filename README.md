@@ -388,6 +388,32 @@ The error names the limit: `RequestTimeoutError: Request timed out (the model
 server sent nothing for 600000 ms)` for the idle limit, `(The operation was
 aborted due to timeout)` for the request limit.
 
+## Clockwork
+
+Clockwork is Rick's ticketing and cost service. When it is configured, every
+model call Gwen makes is recorded there, so her OpenRouter spend is attributed
+to her instead of showing up unattributed:
+
+```sh
+CLOCKWORK_URL=https://clockwork.ash4d.com   # base address, no trailing /api/v1
+CLOCKWORK_TOKEN=<the agent's bearer token>
+CLOCKWORK_PROJECT=AGENTS                    # optional; this is the default
+```
+
+Recording is on only when both `CLOCKWORK_URL` and `CLOCKWORK_TOKEN` are set
+and non-blank. What is posted: one `chat` ticket per agent, conversation and
+UTC day in project `AGENTS`, carrying that day's usage totals (rounds, input,
+cached and output tokens, cost, latency) plus the OpenRouter generation ids of
+every model call, which Clockwork uses to verify the cost. A self-hosted model
+has no generation ids, so none are posted for it. Totals accumulate on one run
+per ticket, and the ledger lives at `<dataDir>/clockwork/ledger.json`.
+
+An outage never delays a reply. `record()` only writes the local ledger and
+schedules the post; the flush runs on its own with a 10 s limit per request, a
+failed entry stays dirty, and a retry timer flushes every 5 minutes. Both a
+failed turn and a failed or timed-out research job record the usage they did
+spend.
+
 ## Long tasks: handoff, clear, resume
 
 A task that needs more than one run's budget carries itself on. The host watches each front-model run and stops it at the first limit reached:

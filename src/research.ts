@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { callModel, type OpenRouter } from '@openrouter/agent';
+import { type Clockwork, generationTracker, type TurnUsage } from './clockwork.js';
 import type { ReplyTarget } from './adapters/types.js';
 import type { ResearchConfig } from './config.js';
 import type { Hindsight } from './memory.js';
@@ -45,6 +46,8 @@ export class Research {
     private onSettled: (job: Job) => void,
     /** The bot's own name, used in the restart error and the library source line. */
     private agentName: string = 'Gwen',
+    /** Where this worker's model calls are posted. Null when Clockwork is not configured. */
+    private clockwork: Clockwork | null = null,
   ) {}
 
   /** `libraryTopic`, when given, files the finished report in the library under that topic. */
@@ -99,8 +102,13 @@ export class Research {
   private async run(job: Job): Promise<void> {
     const started = Date.now();
     const deadline = AbortSignal.timeout(this.cfg.timeoutMs);
+    // Clockwork: what this worker's model calls spent, recorded under the
+    // conversation that asked for the job. A failed or timed-out job records
+    // its usage too, so the tracker is passed whether or not the run finishes.
+    const t = generationTracker(Boolean(this.cfg.baseUrl));
+    let run: Parameters<typeof finish>[0] | undefined;
     try {
-      const run = callModel(this.client, {
+      run = callModel(this.client, {
         ...modelFields(this.cfg),
         instructions: INSTRUCTIONS,
         input: `Question: ${job.question}\n\nContext from the conversation:\n${job.context || '(none given)'}\n\nToday is ${now().slice(0, 10)}.${job.libraryTopic ? `\n\n${LIBRARY_NOTE}` : ''}`,
@@ -109,6 +117,7 @@ export class Research {
         maxOutputTokens: MAX_REPORT_TOKENS,
         toolTimeoutMs: TOOL_TIMEOUT_MS,
         signal: deadline,
+        hooks: t.hooks,
       });
       const { text, usage } = await finish(run);
       if (!text) throw new Error('the research model returned an empty report');
@@ -119,6 +128,7 @@ export class Research {
       const timedOut = deadline.aborted;
       this.settle(job, { error: timedOut ? `research timed out after ${this.cfg.timeoutMs} ms` : errText(e) });
     }
+    this.record(job, run, t.ids, Date.now() - started);
     log.info('research settled', {
       job: job.id,
       status: job.status,
@@ -144,6 +154,30 @@ export class Research {
       job.library = { error: errText(e) };
     }
     this.store.saveJob(job);
+  }
+
+  /** Post one settled job's usage. Never throws: recording must not break a job. */
+  private record(job: Job, run: Parameters<typeof finish>[0] | undefined, ids: readonly string[], durationMs: number): void {
+    if (!this.clockwork || !run) return;
+    void run
+      .getUsage()
+      .then((u) => {
+        if (u.modelCalls === 0) return;
+        this.clockwork!.record({
+          conversationId: job.conversationId,
+          adapter: job.adapter,
+          model: this.cfg.model,
+          endedAt: new Date(),
+          durationMs,
+          rounds: u.modelCalls,
+          inputTokens: u.inputTokens,
+          cachedTokens: u.cachedTokens,
+          outputTokens: u.outputTokens,
+          cost: u.cost,
+          generationIds: [...ids],
+        } satisfies TurnUsage);
+      })
+      .catch((e) => log.error('clockwork: record failed', { error: errText(e) }));
   }
 
   private settle(job: Job, outcome: { report: string } | { error: string }): void {
