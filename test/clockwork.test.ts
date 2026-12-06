@@ -1006,8 +1006,9 @@ test('send_failure_counted_once', async () => {
       name: 'cli',
       start: async () => {},
       // The reply send rejects; the error-path send after it succeeds.
-      send: async (message: string) => {
-        if (message === 'There are 12 lines.') throw new Error('send failed');
+      // Adapter.send is called (conversationId, text, replyRef).
+      send: async (_conv: string, text: string) => {
+        if (text === 'There are 12 lines.') throw new Error('send failed');
       },
       typing: () => () => {},
       stop: async () => {},
