@@ -62,6 +62,9 @@ export interface LedgerEntry {
   dirty: boolean;
   /** Whether any turn of this entry reported a cost: `cost_reported_usd` is omitted when none did. */
   costReported: boolean;
+  /** Bumped by every record() on this entry: a flush that spans a bump must not
+   * clear dirty, or the new totals wait for a later turn that may never come. */
+  version: number;
 }
 
 const RETRY_MS = 5 * 60_000;
@@ -149,7 +152,10 @@ export class Clockwork {
     try {
       const parsed: unknown = JSON.parse(raw);
       if (!Array.isArray(parsed) || !parsed.every(isEntry)) throw new Error('not a ledger');
-      return parsed as LedgerEntry[];
+      const loaded = parsed as LedgerEntry[];
+      // A ledger written before `version` existed loads with it at 0.
+      for (const e of loaded) if (typeof e.version !== 'number') e.version = 0;
+      return loaded;
     } catch {
       if (!this.ledgerLogged) {
         this.ledgerLogged = true;
@@ -201,6 +207,7 @@ export class Clockwork {
           runId: null,
           dirty: false,
           costReported: false,
+          version: 0,
         };
         this.entries_.push(e);
       }
@@ -215,6 +222,7 @@ export class Clockwork {
         e.costReported = true;
       }
       for (const id of u.generationIds) if (!e.generationIds.includes(id)) e.generationIds.push(id);
+      e.version += 1;
       e.dirty = true;
       this.save();
       if (!this.closed) setImmediate(() => void this.flush());
@@ -312,6 +320,10 @@ export class Clockwork {
     }
 
     const run = (await this.request('GET', `/runs/${encodeURIComponent(e.runId)}`)) as { state?: unknown };
+    // Totals recorded while the POST below is in flight bump the version: the
+    // post that returns carries this snapshot, so the entry stays dirty and
+    // drive() posts the newer totals after it.
+    const versionBeforePost = e.version;
     const usage = usageOf(e);
     const path =
       run.state === 'running'
@@ -320,7 +332,7 @@ export class Clockwork {
     const body = run.state === 'running' ? { result_summary: `${e.rounds} model calls`, usage } : { usage };
     await this.request('POST', path, body);
 
-    e.dirty = false;
+    if (e.version === versionBeforePost) e.dirty = false;
     this.save();
     log.info('clockwork: recorded', { label: e.label, ticketId: e.ticketId, runId: e.runId, rounds: e.rounds });
   }
