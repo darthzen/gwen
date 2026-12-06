@@ -23,6 +23,8 @@ export interface ClockworkConfig {
   token: string;
   /** The project the tickets live in. */
   project: string;
+  /** Bound on close()'s final flush, in ms. Default 15000. Not read from env. */
+  closeTimeoutMs?: number;
 }
 
 /** What one turn of one model cost. */
@@ -76,6 +78,8 @@ function dayDiff(a: string, b: string): number {
 }
 
 const RETRY_MS = 5 * 60_000;
+/** How long close() will wait to post what is still dirty before it gives up. */
+const CLOSE_TIMEOUT_MS = 15_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 /** Clockwork verifies one generation per id; the field is capped to what it accepts. */
 const MAX_IDS = 500;
@@ -370,14 +374,37 @@ export class Clockwork {
     return parsed;
   }
 
-  /** Clear the retry timer and wait for an in-flight flush. */
+  /**
+   * Post what is still dirty, then stop. Clear the retry timer, wait for any
+   * in-flight flush, and if an entry is still dirty run one more; all of it
+   * bounded by closeTimeoutMs. A flush cut off by the bound leaves its entries
+   * dirty in the ledger file, which the next process on the same data dir
+   * posts. close() never throws: shutting down is not a place to fail.
+   */
   async close(): Promise<void> {
-    this.closed = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
-    if (this.inFlight) await this.inFlight;
+    const limit = this.cfg.closeTimeoutMs ?? CLOSE_TIMEOUT_MS;
+    const work = (async () => {
+      if (this.inFlight) await this.inFlight;
+      if (this.entries_.some((e) => e.dirty)) await this.flush();
+    })();
+    let timer: NodeJS.Timeout | null = null;
+    try {
+      await Promise.race([
+        work.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, limit);
+        }),
+      ]);
+    } catch {
+      // unreachable: work's rejection is caught above. Kept so close() never throws.
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    this.closed = true;
   }
 }
 
