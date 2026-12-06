@@ -1,4 +1,5 @@
 import { callModel, type OpenRouter } from '@openrouter/agent';
+import { Clockwork, generationTracker, type TurnUsage } from './clockwork.js';
 import type { ChatAdapter, Incoming, ReplyTarget } from './adapters/types.js';
 import type { Config } from './config.js';
 import { RecentLines, frameJobResult, frameMessage } from './frame.js';
@@ -7,7 +8,7 @@ import { Budget, Handoffs, callsMade, copied, countStall, frameCapped, frameInte
 import { SAME_PROBLEM, routeMessage, sameProblem } from './jev.js';
 import { log, errText } from './log.js';
 import { Hindsight } from './memory.js';
-import { createClient, finish, maxSteps, modelFields } from './openrouter.js';
+import { createClient, finish, maxSteps, modelFields, type Usage } from './openrouter.js';
 import { KeyedQueue } from './queue.js';
 import { Research } from './research.js';
 import { Sandbox } from './sandbox.js';
@@ -84,9 +85,12 @@ export class Gwen {
   private handoffs: Handoffs;
   /** Automatic resumes in a row, per conversation. A message from a person starts it again. */
   private chain = new Map<string, Checkpoint & { resume: number }>();
+  /** Where every model call's usage is posted. Null when CLOCKWORK_* is not set. */
+  private clockwork: Clockwork | null;
 
   constructor(private cfg: Config) {
     this.client = createClient(cfg.openrouterKey, cfg.front, undefined, cfg.agentName);
+    this.clockwork = cfg.clockwork ? new Clockwork(cfg.clockwork, cfg.dataDir, cfg.agentName) : null;
     this.store = new Store(cfg.dataDir, cfg.history);
     this.transcript = new Transcript(cfg.dataDir);
     this.handoffs = new Handoffs(cfg.dataDir, cfg.handoff);
@@ -112,6 +116,7 @@ export class Gwen {
       this.memory,
       (job) => this.deliver(job),
       cfg.agentName,
+      this.clockwork,
     );
     this.schedule = new Scheduler(
       new ScheduleStore(cfg.dataDir),
@@ -156,6 +161,7 @@ export class Gwen {
   async stop(): Promise<void> {
     this.schedule.stop();
     await this.live.close();
+    await this.clockwork?.close();
   }
 
   /** Answer a message from a person. */
@@ -365,9 +371,49 @@ export class Gwen {
     // One more request on the same conversation, made the way the SDK makes
     // the final one of a run that hit a limit: the tools stay in the request
     // and may not be called.
+    // Clockwork: what this turn's model calls spent, posted once at its end.
+    // Every front callModel gets its own generation tracker, whose ids are
+    // merged here; a turn that failed still records.
+    const cw = {
+      rounds: 0,
+      inputTokens: 0,
+      cachedTokens: 0,
+      outputTokens: 0,
+      cost: undefined as number | undefined,
+      durationMs: 0,
+      generationIds: [] as string[],
+    };
+    const addCalls = (u: Usage, ids: readonly string[], ms: number): void => {
+      cw.rounds += u.rounds;
+      cw.inputTokens += u.inputTokens;
+      cw.cachedTokens += u.cachedTokens;
+      cw.outputTokens += u.outputTokens;
+      if (u.cost !== undefined) cw.cost = (cw.cost ?? 0) + u.cost;
+      cw.durationMs += ms;
+      for (const id of ids) if (!cw.generationIds.includes(id)) cw.generationIds.push(id);
+    };
+    // The main run, kept so a turn that dies mid-run can still have its usage
+    // read: getUsage() never rejects.
+    let mainRun: Parameters<typeof finish>[0] | undefined;
+    let mainIds: readonly string[] = [];
+    const mainAt = Date.now();
+    // One more request on the same conversation, made the way the SDK makes
+    // the final one of a run that hit a limit: the tools stay in the request
+    // and may not be called.
     const ask = async (directive: string): Promise<string> => {
-      const again = callModel(this.client, { ...request, input: directive, toolChoice: 'none', stopWhen: maxSteps(1), allowFinalResponse: false });
-      return (await finish(again)).text;
+      const t = generationTracker(Boolean(this.cfg.front.baseUrl));
+      const at = Date.now();
+      const again = callModel(this.client, {
+        ...request,
+        input: directive,
+        toolChoice: 'none',
+        stopWhen: maxSteps(1),
+        allowFinalResponse: false,
+        hooks: t.hooks,
+      });
+      const { text, usage } = await finish(again);
+      addCalls(usage, t.ids, Date.now() - at);
+      return text;
     };
     const post = async (message: string): Promise<void> => {
       await send(message);
@@ -381,14 +427,19 @@ export class Gwen {
         })
       : undefined;
     try {
+      const t = generationTracker(Boolean(this.cfg.front.baseUrl));
       const run = callModel(this.client, {
         ...request,
         input,
         stopWhen: budget ? budget.stopWhen : maxSteps(this.cfg.front.maxSteps),
+        hooks: t.hooks,
         // What the model is asked for when a limit stops it mid-task.
         ...(budget ? { allowFinalResponse: handoffDirective(this.cfg.ownerName, from !== undefined) } : {}),
       });
+      mainRun = run;
+      mainIds = t.ids;
       const { text, usage } = await finish(run);
+      addCalls(usage, t.ids, Date.now() - mainAt);
       Object.assign(record, usage, { modelMs: Date.now() - started, emptyReply: !text || undefined });
 
       if (budget?.handedOff(usage.rounds) && text) {
@@ -414,6 +465,15 @@ export class Gwen {
       record.replyChars = reply.length;
     } catch (e) {
       record.error = errText(e);
+      // A run that died still spent something; getUsage() never rejects.
+      if (mainRun) {
+        const u = await mainRun.getUsage();
+        addCalls(
+          { rounds: u.modelCalls, inputTokens: u.inputTokens, cachedTokens: u.cachedTokens, outputTokens: u.outputTokens, cost: u.cost },
+          mainIds,
+          Date.now() - mainAt,
+        );
+      }
       const calls = callsMade(added, input);
       record.toolCallsBeforeError = calls.length;
       if (!sent && !handingOff && this.handoffs.enabled && calls.length > 0) {
@@ -447,6 +507,27 @@ export class Gwen {
       live.end();
       record.totalMs = Date.now() - started + (typeof record.prepMs === 'number' ? record.prepMs : 0);
       (record.error ? log.error : log.info)('turn', record);
+      // A turn that made no model call records nothing. Recording must never
+      // break a turn, so even a thrown error is only a log line.
+      if (this.clockwork && cw.rounds > 0) {
+        try {
+          this.clockwork.record({
+            conversationId: target.conversationId,
+            adapter: target.adapter,
+            model: this.cfg.front.model,
+            endedAt: new Date(),
+            durationMs: cw.durationMs,
+            rounds: cw.rounds,
+            inputTokens: cw.inputTokens,
+            cachedTokens: cw.cachedTokens,
+            outputTokens: cw.outputTokens,
+            cost: cw.cost,
+            generationIds: cw.generationIds,
+          } satisfies TurnUsage);
+        } catch (e) {
+          log.error('clockwork: record failed', { error: errText(e) });
+        }
+      }
     }
     return sent;
   }

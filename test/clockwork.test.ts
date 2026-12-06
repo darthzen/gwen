@@ -852,3 +852,99 @@ test('tracker_with_callModel', async () => {
     }
   }
 });
+
+// ---- Step 3: wiring -----------------------------------------------------------
+//
+// One whole turn through a real Gwen, as test/model-errors.test.ts builds one:
+// a tool call then an answer, and the fake Clockwork below must be posted a
+// complete whose usage.rounds is 2. The front model is self-hosted here (the
+// fake model server), so the turn carries no generation ids.
+
+test('front_turn_records', async () => {
+  const mod = await clockworkModule();
+  const { Gwen } = await import('../src/gwen.js');
+  const { mkdtempSync: mkd, rmSync: rm } = await import('node:fs');
+  const fake = await fakeClockwork();
+  const model = await fakeModel((req) =>
+    req.index === 0 ? { calls: [{ name: 'search_history', arguments: { query: 'lines' } }] } : { text: 'There are 12 lines.' },
+  );
+  const dataDir = mkd(join(tmpdir(), 'gwen-cw-wiring-'));
+  try {
+    const cwConfigValue: ClockworkConfig = { url: fake.url, token: TOKEN, project: 'AGENTS' };
+    const m = { maxSteps: 8, baseUrl: model.url, apiKey: '', requestTimeoutMs: 5000, idleTimeoutMs: 0 };
+    const cfg = {
+      openrouterKey: 'k',
+      front: { ...m, model: 'fake', maxOutputTokens: 512 },
+      history: { maxChars: 120_000, maxResultChars: 20_000 },
+      handoff: { maxResumes: 3, stallNotes: 0, inputTokens: 0, items: 0 },
+      research: { ...m, model: 'fake', timeoutMs: 1000, maxCostUsd: 1 },
+      jev: { model: 'fake', timeoutMs: 1 },
+      memory: {
+        url: 'http://127.0.0.1:9',
+        key: '',
+        banks: { user: 'u', self: 's' },
+        libraryBank: 'l',
+        prefetchTimeoutMs: 1,
+        prefetchMaxTokens: 1,
+      },
+      web: { searxngUrl: 'http://127.0.0.1:9', firecrawlUrl: 'http://127.0.0.1:9' },
+      mcp: { callTimeoutMs: 1000 },
+      sandbox: null,
+      dataDir,
+      profiles: { dir: '', file: join(dataDir, 'model-profile'), drainMs: 1000 },
+      skillsDir: '',
+      persona: 'You are a test.',
+      personaFile: '',
+      hotReload: false,
+      ownerName: 'Owner',
+      agentName: 'Gwen',
+      timeZone: 'UTC',
+      adapters: ['cli'],
+      buzz: null,
+      telegram: null,
+      clockwork: cwConfigValue,
+    } as unknown as Parameters<typeof Gwen>[0];
+    const gwen = new Gwen(cfg);
+    const adapter = {
+      name: 'cli',
+      start: async () => {},
+      send: async () => {},
+      typing: () => () => {},
+      stop: async () => {},
+    };
+    gwen.register(adapter as never);
+    try {
+      gwen.deliverScheduled({
+        id: 's1',
+        name: 'count',
+        cron: '* * * * *',
+        prompt: 'Count the lines.',
+        target: { adapter: 'cli', conversationId: 'cli:local', replyRef: null },
+        createdAt: new Date(0).toISOString(),
+      });
+      await gwen.idle();
+      await gwen.stop();
+    } finally {
+      /* the ledger file is what the next block reads */
+    }
+    assert.equal(model.requests.length, 2, 'one tool call then an answer is two model requests');
+    // The turn's record() persisted the ledger. A Clockwork on the same data
+    // dir reads it back and flushes it, which is the deterministic way to wait
+    // for the post: the turn itself never awaits one.
+    const reader = makeClockwork(mod, dataDir, fake.url, fetch);
+    try {
+      await reader.flush();
+      const complete = fake.requests.find((r) => shaped(r) === 'POST /api/v1/runs/RN1/complete');
+      assert.ok(complete, 'the fake received a complete for the turn');
+      const usage = (complete!.body as { usage: { rounds: number; generation_ids?: string[] } }).usage;
+      assert.equal(usage.rounds, 2, 'the turn posted the two model calls it made');
+      assert.equal(usage.generation_ids, undefined, 'a self-hosted front model posts no generation ids');
+    } finally {
+      await reader.close();
+    }
+  } finally {
+    rm(dataDir, { recursive: true, force: true });
+    await model.close();
+    await fake.close();
+  }
+});
