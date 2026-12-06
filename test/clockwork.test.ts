@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { callModel } from '@openrouter/agent';
+import { callModel, type HooksManager } from '@openrouter/agent';
 import { loadConfig } from '../src/config.js';
 import { createClient, finish, maxSteps } from '../src/openrouter.js';
 import { fakeModel } from './support/fake-model.js';
@@ -69,8 +69,9 @@ interface ClockworkLike {
 interface ClockworkModule {
   Clockwork: new (cfg: ClockworkConfig, dataDir: string, agentName: string, fetchImpl?: typeof fetch) => ClockworkLike;
   generationTracker(selfHosted: boolean): {
-    onTurnEnd: (context: unknown, response: { id?: string }) => void;
+    hooks: HooksManager;
     ids: string[];
+    add(id: string | undefined): void;
   };
 }
 
@@ -787,65 +788,67 @@ test('one_bad_entry_does_not_block_others', async () => {
 });
 
 // ---- Tracker ------------------------------------------------------------------
+//
+// Contract change (brief GWEN-RUNS-CODE, "Rules" header): job A measured that
+// onTurnEnd in @openrouter/agent 1.2.2 fires once per tool round, so it never
+// sees a turn's first response. The tracker therefore rides the PostModelCall
+// hook, which the SDK emits once per model call, and every model call must be
+// recorded (Clockwork verifies one generation per id).
 
 test('tracker_collects_ids', async () => {
   const { generationTracker } = await clockworkModule();
   const t = generationTracker(false);
-  t.onTurnEnd({}, { id: 'gen-a' });
-  t.onTurnEnd({}, { id: 'gen-b' });
-  t.onTurnEnd({}, {});
-  assert.deepEqual(t.ids, ['gen-a', 'gen-b'], 'a response with no id collects nothing');
+  t.add('gen-a');
+  t.add('gen-b');
+  t.add(undefined);
+  t.add('');
+  t.add('gen-a');
+  assert.deepEqual(t.ids, ['gen-a', 'gen-b'], 'undefined, empty and repeated ids collect nothing');
 });
 
 test('tracker_self_hosted', async () => {
   const { generationTracker } = await clockworkModule();
   const t = generationTracker(true);
-  t.onTurnEnd({}, { id: 'gen-a' });
-  t.onTurnEnd({}, { id: 'gen-b' });
+  t.add('gen-a');
   assert.deepEqual(t.ids, [], 'a self-hosted model has no OpenRouter generation ids');
 });
 
-// BRIEF DEFECT, reported rather than silently adjusted. The brief says
-// onTurnEnd is called "once per model request (2)" for a tool call then a text
-// reply. In @openrouter/agent 1.2.2 it fires once per TOOL ROUND: the first
-// request of a round never fires it, and a round that ends in text fires
-// nothing. Measured against the fake model below: 2 model requests, onTurnEnd
-// called once, carrying the second response's id. So the tracker sees every
-// response except a turn's first one. The assertion here is what the SDK
-// actually does, so the test fails only if job B wires the tracker wrong.
+// The tracker's hooks, passed to callModel, must see one PostModelCall per
+// model request. Measured here for 1, 2 and 3 model requests (0, 1 and 2 tool
+// calls before the text). If PostModelCall does not fire once per model
+// request, this fails on the measured counts: no fallback.
 test('tracker_with_callModel', async () => {
   const { generationTracker } = await clockworkModule();
   const { tool } = await import('@openrouter/agent');
   const { z } = await import('zod');
   const noop = tool({ name: 'noop', inputSchema: z.object({}), execute: async () => ({ ok: true }) });
-  const model = await fakeModel((req) =>
-    req.index === 0 ? { calls: [{ name: 'noop', arguments: {} }] } : { text: 'done' },
-  );
-  try {
-    const t = generationTracker(false);
-    let seen = 0;
-    const counted = (context: unknown, response: { id?: string }) => {
-      seen++;
-      t.onTurnEnd(context, response);
-    };
-    const client = createClient(
-      'k',
-      { model: 'fake', maxSteps: 8, baseUrl: model.url, apiKey: '', requestTimeoutMs: 90_000, idleTimeoutMs: 0 },
-      { strategy: 'none' } as never,
+
+  for (const requests of [1, 2, 3]) {
+    const model = await fakeModel((req) =>
+      req.index < requests - 1 ? { calls: [{ name: 'noop', arguments: {} }] } : { text: 'done' },
     );
-    const run = callModel(client, {
-      model: 'fake',
-      input: 'hi',
-      tools: [noop],
-      stopWhen: maxSteps(8),
-      onTurnEnd: counted,
-    });
-    const { text } = await finish(run);
-    assert.equal(text, 'done');
-    assert.equal(model.requests.length, 2, 'a tool call then a text reply is two model requests');
-    assert.equal(seen, 1, 'onTurnEnd fired once per tool round, not once per model request');
-    assert.deepEqual(t.ids, model.requests.slice(1).map((r) => `resp_${r.index}`), 'the tracker holds the ids it was given');
-  } finally {
-    await model.close();
+    try {
+      const t = generationTracker(false);
+      const client = createClient(
+        'k',
+        { model: 'fake', maxSteps: 8, baseUrl: model.url, apiKey: '', requestTimeoutMs: 90_000, idleTimeoutMs: 0 },
+        { strategy: 'none' } as never,
+      );
+      const run = callModel(client, {
+        model: 'fake',
+        input: 'hi',
+        tools: [noop],
+        stopWhen: maxSteps(8),
+        hooks: t.hooks,
+      });
+      const { text } = await finish(run);
+      await t.hooks.drain();
+      assert.equal(text, 'done');
+      assert.equal(model.requests.length, requests, `${requests} model request(s) were made`);
+      assert.equal(t.ids.length, requests, `PostModelCall fired once per model request for ${requests}`);
+      assert.equal(new Set(t.ids).size, requests, `the ${requests} ids are distinct`);
+    } finally {
+      await model.close();
+    }
   }
 });
