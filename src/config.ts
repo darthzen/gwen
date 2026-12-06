@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { ClockworkConfig } from './clockwork.js';
 
 // All configuration comes from the environment and is read once, here. Every
 // setting has its name, default and validation on one line of loadConfig.
@@ -179,6 +180,8 @@ export interface Config {
   buzz: BuzzConfig | null;
   /** Present only when the telegram adapter is enabled. */
   telegram: TelegramConfig | null;
+  /** Present only when both CLOCKWORK_URL and CLOCKWORK_TOKEN are set and non-blank. */
+  clockwork: ClockworkConfig | null;
 }
 
 function text(name: string, fallback?: string): string {
@@ -237,6 +240,14 @@ function oneOf<T extends string>(name: string, allowed: readonly T[], fallback: 
 function effortFor(name: string, model: string, fallback: Effort): Effort | undefined {
   if (model.startsWith('@preset/') && !process.env[name]?.trim()) return undefined;
   return oneOf(name, EFFORTS, fallback);
+}
+
+/** Clockwork is on only with both an address and a token; a blank one is off. */
+function clockworkConfig(): ClockworkConfig | null {
+  const url = text('CLOCKWORK_URL', '');
+  const token = text('CLOCKWORK_TOKEN', '');
+  if (url === '' || token === '') return null;
+  return { url, token, project: text('CLOCKWORK_PROJECT', 'AGENTS') };
 }
 
 function list(name: string, fallback: string): string[] {
@@ -358,5 +369,6 @@ export function loadConfig(): Config {
           peerMinIntervalMs: number('TELEGRAM_PEER_MIN_INTERVAL_MS', 5_000),
         }
       : null,
+    clockwork: clockworkConfig(),
   };
 }
