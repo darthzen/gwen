@@ -1,7 +1,8 @@
 // WP-01: the model-profile switch.
 //
 // A profile is an env-style file that may set only GWEN_FRONT_* and GWEN_RESEARCH_*
-// variables. The active one is named by a single line in a selector file that lives
+// variables, plus TELEGRAM_PEER_MAX_TURNS (0.14.0: the bot-to-bot cap follows the
+// model, so a local profile can run uncapped and a paid one capped). The active one is named by a single line in a selector file that lives
 // outside git. Three paths reach the same two files: the Kubernetes ConfigMap
 // (mounted read-only, changed by a redeploy), `dist/profile-cli.js` (exec'd on the
 // pod), and the `/profile` chat command. All three end in the selector changing, and
@@ -15,7 +16,7 @@ import { join } from 'node:path';
 import { log } from './log.js';
 
 /** The only variable names a profile may set. Secrets are not in this namespace. */
-export const PROFILE_KEY = /^GWEN_(FRONT|RESEARCH)_[A-Z_]+$/;
+export const PROFILE_KEY = /^(GWEN_(FRONT|RESEARCH)_[A-Z_]+|TELEGRAM_PEER_MAX_TURNS)$/;
 
 /** A bare profile name: no slashes, no dots, no surprises from a ConfigMap key. */
 const PROFILE_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;

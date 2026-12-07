@@ -35,11 +35,11 @@ async function waitFor(check: () => boolean, what: string): Promise<void> {
   }
 }
 
-test('PROFILE_KEY accepts only GWEN_FRONT_* and GWEN_RESEARCH_* names', () => {
-  for (const ok of ['GWEN_FRONT_MODEL', 'GWEN_RESEARCH_BASE_URL', 'GWEN_FRONT_IDLE_TIMEOUT_MS']) {
+test('PROFILE_KEY accepts only GWEN_FRONT_*, GWEN_RESEARCH_* and TELEGRAM_PEER_MAX_TURNS', () => {
+  for (const ok of ['GWEN_FRONT_MODEL', 'GWEN_RESEARCH_BASE_URL', 'GWEN_FRONT_IDLE_TIMEOUT_MS', 'TELEGRAM_PEER_MAX_TURNS']) {
     assert.ok(PROFILE_KEY.test(ok), `${ok} should be allowed`);
   }
-  for (const bad of ['OPENROUTER_API_KEY', 'PATH', 'GWEN_PERSONA_FILE', 'GWEN_DATA_DIR', 'GWEN_FRONT_']) {
+  for (const bad of ['OPENROUTER_API_KEY', 'PATH', 'GWEN_PERSONA_FILE', 'GWEN_DATA_DIR', 'GWEN_FRONT_', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_PEERS', 'TELEGRAM_PEER_MAX_TURNS_X']) {
     assert.ok(!PROFILE_KEY.test(bad), `${bad} should be rejected`);
   }
 });
@@ -476,6 +476,21 @@ test('a profile reaches loadConfig: front moves, research stays', () => {
     // Research is in neither profile's changed set: it stays on OpenRouter.
     assert.equal(after.research.model, before.research.model);
     assert.equal(after.openrouterKey, 'test-key');
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('applyProfile carries TELEGRAM_PEER_MAX_TURNS over the env value', () => {
+  const d = dir();
+  try {
+    writeFileSync(join(d, 'local.env'), 'GWEN_FRONT_MODEL=m\nTELEGRAM_PEER_MAX_TURNS=1000000\n');
+    const file = join(d, 'model-profile');
+    writeFileSync(file, 'local\n');
+    const env: NodeJS.ProcessEnv = { TELEGRAM_PEER_MAX_TURNS: '6' };
+    const result = applyProfile(env, { dir: d, file });
+    assert.deepEqual(result.applied, ['GWEN_FRONT_MODEL', 'TELEGRAM_PEER_MAX_TURNS']);
+    assert.equal(env.TELEGRAM_PEER_MAX_TURNS, '1000000');
   } finally {
     rmSync(d, { recursive: true, force: true });
   }
