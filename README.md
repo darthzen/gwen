@@ -416,6 +416,27 @@ failed entry stays dirty, and a retry timer flushes every 5 minutes. Both a
 failed turn and a failed or timed-out research job record the usage they did
 spend.
 
+### Project jobs (0.15.0)
+
+The chat tickets are for general work. A project job is a ticket in its own
+project (Tapestry builds: `TDEV`), handed to the bot by its ref. Two tools,
+offered whenever Clockwork is configured:
+
+- `job_start {ticket}` claims the ticket and returns its title, description
+  (which names the brief) and acceptance criteria. One active job per
+  conversation.
+- `job_finish {outcome: complete | fail, summary}` completes or fails the run
+  with the summary as the job report.
+
+While a job is active in a conversation, that conversation's usage goes to the
+job's run, not the chat ticket, and the harness heartbeats the run every 45 s
+(Clockwork abandons a run after 120 s without one). Usage in other
+conversations still goes to their chat tickets. Active jobs persist in
+`<dataDir>/clockwork/jobs.json`, so a restart resumes the heartbeats. A run
+that Clockwork abandoned meanwhile is marked, its usage is still posted, and
+`job_finish` reports `abandoned: true`; the ticket goes back to `open` and can
+be claimed again.
+
 ## Long tasks: handoff, clear, resume
 
 A task that needs more than one run's budget carries itself on. The host watches each front-model run and stops it at the first limit reached:
