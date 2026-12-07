@@ -59,3 +59,30 @@ test('a body that is not a request with an input list passes through', () => {
   assert.equal(repairToolCalls('not json'), 'not json');
   assert.equal(repairToolCalls('{"input":"hello"}'), '{"input":"hello"}');
 });
+
+test('a hosted model’s reasoning, with no content list, is left out of the request', () => {
+  const hosted = { type: 'reasoning', id: 'r1', summary: [{ type: 'summary_text', text: 't' }], encrypted_content: 'abc' };
+  const emptied = { type: 'reasoning', id: 'r2', summary: [], content: [] };
+  const local = { type: 'reasoning', id: 'r3', summary: [], content: [{ type: 'reasoning_text', text: 'mine' }] };
+  const body = JSON.stringify({
+    model: 'm',
+    input: [{ role: 'user', content: 'x' }, hosted, { role: 'user', content: 'y' }, emptied, local],
+  });
+  const { model, input } = JSON.parse(repairToolCalls(body));
+  assert.equal(model, 'm');
+  assert.deepEqual(input, [{ role: 'user', content: 'x' }, { role: 'user', content: 'y' }, local]);
+});
+
+test('dropping reasoning and repairing a cut-off call happen together', () => {
+  const body = JSON.stringify({
+    input: [
+      { type: 'reasoning', id: 'r1', summary: [] },
+      { type: 'function_call', call_id: 'c1', name: 'f', arguments: '{"a":' },
+      { type: 'function_call_output', call_id: 'c1', output: 'bad' },
+    ],
+  });
+  const { input } = JSON.parse(repairToolCalls(body));
+  assert.equal(input.length, 2);
+  assert.equal(input[0].arguments, '{}');
+  assert.match(input[1].output, /cut off/);
+});

@@ -14,6 +14,15 @@ import { Agent } from 'undici';
 // arguments are replaced with an empty object on the way out, so the model
 // sees its failed call and the error, and can try again.
 //
+// It also drops reasoning that llama-server cannot replay. A history kept
+// while Gwen ran on a hosted model holds that model's reasoning items, with
+// a summary and encrypted content but no `content` list. llama-server
+// rejects any request carrying one with a 400 ("item['content'] is not an
+// array"), so one turn on a hosted thinking model breaks every later local
+// turn in that conversation. Another model's reasoning is no use to the
+// local one, so those items are left out of what is sent; the stored
+// history keeps them.
+//
 // The reply is read whole before it is handed on. Gwen posts a finished reply
 // and never streams to the user, so nothing is lost by that.
 //
@@ -92,8 +101,14 @@ function parses(json: unknown): boolean {
   }
 }
 
+/** A reasoning item with no non-empty `content` list, which llama-server rejects. */
+function unreplayableReasoning(item: Record<string, unknown>): boolean {
+  return item?.type === 'reasoning' && !(Array.isArray(item.content) && item.content.length > 0);
+}
+
 /**
- * Make every tool call in a request body one the server can replay. Returns
+ * Make every item in a request body one the server can replay: reasoning it
+ * cannot read is dropped and every tool call is made to parse. Returns
  * the body unchanged when there is nothing to repair or it is not a request
  * with an `input` list.
  */
@@ -105,7 +120,10 @@ export function repairToolCalls(body: string): string {
     return body;
   }
   if (!Array.isArray(request?.input)) return body;
-  const items = request.input as Array<Record<string, unknown>>;
+  const all = request.input as Array<Record<string, unknown>>;
+  const items = all.filter((item) => !unreplayableReasoning(item));
+  const dropped = items.length !== all.length;
+  request.input = items;
   const broken = new Set<unknown>();
   for (const item of items) {
     if (item?.type === 'function_call' && !parses(item.arguments)) {
@@ -113,7 +131,7 @@ export function repairToolCalls(body: string): string {
       broken.add(item.call_id);
     }
   }
-  if (broken.size === 0) return body;
+  if (broken.size === 0) return dropped ? JSON.stringify(request) : body;
   for (const item of items) {
     if (item?.type === 'function_call_output' && broken.has(item.call_id) && typeof item.output === 'string') {
       item.output += CUT_OFF_HINT;
