@@ -11,6 +11,13 @@ import { log, errText } from './log.js';
 // `chat` ticket per agent, conversation and UTC day; the totals of that day
 // accumulate on one run there.
 //
+// Project jobs (0.15.0, Rick 2026-12-07): while a job started with job_start
+// is active in a conversation, that conversation's usage goes to the job's
+// run instead of the chat ticket, and the harness heartbeats the run until
+// job_finish. One active job per conversation. Jobs persist in
+// clockwork/jobs.json, so a restart resumes heartbeats; a run Clockwork
+// abandoned meanwhile (no heartbeat for 120 s) is reported, never hidden.
+//
 // Nothing here may hold up a reply: record() is synchronous and only writes a
 // local ledger, the flush that talks to Clockwork runs on its own, and every
 // failure leaves the entry dirty for the next flush. Clockwork being down costs
@@ -25,7 +32,57 @@ export interface ClockworkConfig {
   project: string;
   /** Bound on close()'s final flush, in ms. Default 15000. Not read from env. */
   closeTimeoutMs?: number;
+  /** Heartbeat period for active jobs, in ms. Default 45000. Not read from env. */
+  heartbeatMs?: number;
 }
+
+/** A project job claimed with job_start, active in one conversation. */
+export interface ActiveJob {
+  adapter: string;
+  conversationId: string;
+  /** The ticket's id and its ref (e.g. TDEV-3). */
+  ticketId: string;
+  ref: string;
+  runId: string;
+  startedAt: string;
+  model: string;
+  rounds: number;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  cost: number;
+  costReported: boolean;
+  durationMs: number;
+  generationIds: string[];
+  dirty: boolean;
+  version: number;
+  /** Clockwork answered run_not_running: the run timed out or was closed elsewhere. */
+  abandoned: boolean;
+}
+
+/** What job_start returns to the model. */
+export interface JobStarted {
+  ticket: string;
+  run: string;
+  title: string;
+  description: string;
+  acceptance_criteria: string;
+}
+
+/** An error from Clockwork with its HTTP status and the error code of its body. */
+export class ClockworkHttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string | null,
+  ) {
+    super(message);
+    this.name = 'ClockworkHttpError';
+  }
+}
+
+const notRunning = (e: unknown): boolean =>
+  e instanceof ClockworkHttpError && e.status === 409 && e.code === 'run_not_running';
 
 /** What one turn of one model cost. */
 export interface TurnUsage {
@@ -78,6 +135,7 @@ function dayDiff(a: string, b: string): number {
 }
 
 const RETRY_MS = 5 * 60_000;
+const HEARTBEAT_MS = 45_000;
 /** How long close() will wait to post what is still dirty before it gives up. */
 const CLOSE_TIMEOUT_MS = 15_000;
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -89,8 +147,8 @@ export function labelFor(agentName: string, adapter: string, conversationId: str
   return 'cv-' + createHash('sha256').update(`${agentName}|${adapter}|${conversationId}|${day}`).digest('hex').slice(0, 16);
 }
 
-/** The usage object of Clockwork spec 8.1, for one ledger entry's totals. */
-function usageOf(e: LedgerEntry): Record<string, unknown> {
+/** The usage object of Clockwork spec 8.1, for one ledger entry's or job's totals. */
+function usageOf(e: Pick<LedgerEntry, 'model' | 'inputTokens' | 'cachedTokens' | 'outputTokens' | 'durationMs' | 'rounds' | 'costReported' | 'cost' | 'generationIds'>): Record<string, unknown> {
   const ids = e.generationIds.slice(0, MAX_IDS);
   return {
     model_requested: e.model,
@@ -134,6 +192,9 @@ export class Clockwork {
   private closed = false;
   private tmpSeq = 0;
   private ledgerLogged = false;
+  private readonly jobsPath: string;
+  private jobs_: ActiveJob[] = [];
+  private beatTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly cfg: ClockworkConfig,
@@ -142,9 +203,142 @@ export class Clockwork {
     private readonly fetchImpl: typeof fetch = fetch,
   ) {
     this.ledgerPath = join(dataDir, 'clockwork', 'ledger.json');
+    this.jobsPath = join(dataDir, 'clockwork', 'jobs.json');
     this.entries_ = this.readLedger();
+    this.jobs_ = this.readJobs();
     this.timer = setInterval(() => void this.flush(), RETRY_MS);
     this.timer.unref();
+    this.syncBeat();
+  }
+
+  // ---- project jobs ---------------------------------------------------------
+
+  private readJobs(): ActiveJob[] {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(this.jobsPath, 'utf8'));
+      if (!Array.isArray(parsed)) throw new Error('not a job list');
+      return parsed.filter(
+        (j): j is ActiveJob =>
+          typeof j === 'object' && j !== null && typeof j.runId === 'string' && typeof j.conversationId === 'string' && typeof j.adapter === 'string',
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  private saveJobs(): void {
+    try {
+      mkdirSync(join(this.jobsPath, '..'), { recursive: true });
+      this.tmpSeq += 1;
+      const tmp = `${this.jobsPath}.${process.pid}.${this.tmpSeq}.tmp`;
+      writeFileSync(tmp, JSON.stringify(this.jobs_, null, 1) + '\n');
+      renameSync(tmp, this.jobsPath);
+    } catch (e) {
+      log.error('clockwork: jobs write failed', { error: errText(e) });
+    }
+  }
+
+  /** The heartbeat timer runs while any job is active and not abandoned. */
+  private syncBeat(): void {
+    const live = !this.closed && this.jobs_.some((j) => !j.abandoned);
+    if (live && !this.beatTimer) {
+      this.beatTimer = setInterval(() => void this.beat(), this.cfg.heartbeatMs ?? HEARTBEAT_MS);
+      this.beatTimer.unref();
+    } else if (!live && this.beatTimer) {
+      clearInterval(this.beatTimer);
+      this.beatTimer = null;
+    }
+  }
+
+  jobs(): ActiveJob[] {
+    return this.jobs_;
+  }
+
+  jobFor(adapter: string, conversationId: string): ActiveJob | undefined {
+    return this.jobs_.find((j) => j.adapter === adapter && j.conversationId === conversationId);
+  }
+
+  /** One heartbeat for every live job, carrying its usage so far. Never throws. */
+  async beat(): Promise<void> {
+    for (const j of this.jobs_.filter((x) => !x.abandoned)) {
+      try {
+        await this.request('POST', `/runs/${encodeURIComponent(j.runId)}/heartbeat`, { usage: usageOf(j) });
+      } catch (err) {
+        if (notRunning(err)) {
+          j.abandoned = true;
+          this.saveJobs();
+          log.warn('clockwork: job run is no longer running', { ticket: j.ref, runId: j.runId });
+        } else {
+          log.error('clockwork: heartbeat failed', { ticket: j.ref, error: errText(err) });
+        }
+      }
+    }
+    this.syncBeat();
+  }
+
+  /**
+   * Claim a ticket for this conversation. From now until finishJob, this
+   * conversation's usage goes to the job's run and the run is heartbeated.
+   */
+  async startJob(adapter: string, conversationId: string, ticket: string, model: string): Promise<JobStarted> {
+    const current = this.jobFor(adapter, conversationId);
+    if (current) throw new Error(`job ${current.ref} is still active in this conversation: finish it with job_finish first`);
+    const t = (await this.request('GET', `/tickets/${encodeURIComponent(ticket)}`)) as {
+      id?: unknown; ref?: unknown; title?: unknown; description?: unknown; acceptance_criteria?: unknown;
+    };
+    if (typeof t.id !== 'string' || t.id === '') throw new Error(`ticket ${ticket} has no id`);
+    const claimed = (await this.request('POST', `/tickets/${encodeURIComponent(ticket)}/claim`, {})) as { run?: { id?: unknown } };
+    const runId = claimed.run?.id;
+    if (typeof runId !== 'string' || runId === '') throw new Error('claim returned no run id');
+    const ref = typeof t.ref === 'string' && t.ref !== '' ? t.ref : ticket;
+    this.jobs_.push({
+      adapter, conversationId, ticketId: t.id, ref, runId, startedAt: new Date().toISOString(), model,
+      rounds: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cost: 0, costReported: false, durationMs: 0,
+      generationIds: [], dirty: false, version: 0, abandoned: false,
+    });
+    this.saveJobs();
+    this.syncBeat();
+    log.info('clockwork: job started', { ticket: ref, runId, conversationId });
+    return {
+      ticket: ref,
+      run: runId,
+      title: typeof t.title === 'string' ? t.title : '',
+      description: typeof t.description === 'string' ? t.description : '',
+      acceptance_criteria: typeof t.acceptance_criteria === 'string' ? t.acceptance_criteria : '',
+    };
+  }
+
+  /**
+   * Close this conversation's job: complete or fail its run with the summary
+   * and the final usage. A run Clockwork no longer holds as running gets its
+   * usage recorded and the job is dropped; the result says so.
+   */
+  async finishJob(
+    adapter: string,
+    conversationId: string,
+    outcome: 'complete' | 'fail',
+    summary: string,
+  ): Promise<{ ticket: string; outcome: 'complete' | 'fail'; status: string | null; abandoned: boolean }> {
+    const j = this.jobFor(adapter, conversationId);
+    if (!j) throw new Error('no job is active in this conversation');
+    const usage = usageOf(j);
+    const path = `/runs/${encodeURIComponent(j.runId)}/${outcome}`;
+    const body = outcome === 'complete' ? { result_summary: summary, usage } : { error: summary.slice(0, 4000), usage };
+    let status: string | null = null;
+    let abandoned = j.abandoned;
+    try {
+      const res = (await this.request('POST', path, body)) as { ticket?: { status?: unknown } };
+      status = typeof res.ticket?.status === 'string' ? res.ticket.status : null;
+    } catch (err) {
+      if (!notRunning(err)) throw err;
+      abandoned = true;
+      await this.request('POST', `/runs/${encodeURIComponent(j.runId)}/usage`, { usage });
+    }
+    this.jobs_ = this.jobs_.filter((x) => x !== j);
+    this.saveJobs();
+    this.syncBeat();
+    log.info('clockwork: job finished', { ticket: j.ref, outcome, status, abandoned });
+    return { ticket: j.ref, outcome, status, abandoned };
   }
 
   // ---- the ledger file ------------------------------------------------------
@@ -198,6 +392,25 @@ export class Clockwork {
    */
   record(u: TurnUsage): void {
     try {
+      const job = this.jobFor(u.adapter, u.conversationId);
+      if (job) {
+        job.model = u.model;
+        job.rounds += u.rounds;
+        job.inputTokens += u.inputTokens;
+        job.cachedTokens += u.cachedTokens;
+        job.outputTokens += u.outputTokens;
+        job.durationMs += u.durationMs;
+        if (u.cost !== undefined) {
+          job.cost += u.cost;
+          job.costReported = true;
+        }
+        for (const id of u.generationIds) if (!job.generationIds.includes(id)) job.generationIds.push(id);
+        job.version += 1;
+        job.dirty = true;
+        this.saveJobs();
+        if (!this.closed) setImmediate(() => void this.flush());
+        return;
+      }
       const day = u.endedAt.toISOString().slice(0, 10);
       const label = labelFor(this.agentName, u.adapter, u.conversationId, day);
       let e = this.entries_.find((x) => x.day === day && x.adapter === u.adapter && x.conversationId === u.conversationId);
@@ -272,6 +485,16 @@ export class Clockwork {
           await this.flushEntry(e);
         } catch (err) {
           log.error('clockwork: post failed', { label: e.label, error: errText(err) });
+        }
+      }
+      for (const j of this.jobs_.filter((x) => x.dirty)) {
+        try {
+          const versionBeforePost = j.version;
+          await this.request('POST', `/runs/${encodeURIComponent(j.runId)}/usage`, { usage: usageOf(j) });
+          if (j.version === versionBeforePost) j.dirty = false;
+          this.saveJobs();
+        } catch (err) {
+          log.error('clockwork: post failed', { label: j.ref, error: errText(err) });
         }
       }
     }
@@ -370,7 +593,11 @@ export class Clockwork {
         parsed = {};
       }
     }
-    if (!res.ok) throw new Error(`${method} ${path} returned ${res.status}`);
+    if (!res.ok) {
+      const code = (parsed as { error?: { code?: unknown } | unknown }).error;
+      const c = typeof code === 'string' ? code : typeof (code as { code?: unknown })?.code === 'string' ? ((code as { code: string }).code) : null;
+      throw new ClockworkHttpError(`${method} ${path} returned ${res.status}${c ? ` ${c}` : ''}`, res.status, c);
+    }
     return parsed;
   }
 
@@ -386,10 +613,14 @@ export class Clockwork {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.beatTimer) {
+      clearInterval(this.beatTimer);
+      this.beatTimer = null;
+    }
     const limit = this.cfg.closeTimeoutMs ?? CLOSE_TIMEOUT_MS;
     const work = (async () => {
       if (this.inFlight) await this.inFlight;
-      if (this.entries_.some((e) => e.dirty)) await this.flush();
+      if (this.entries_.some((e) => e.dirty) || this.jobs_.some((j) => j.dirty)) await this.flush();
     })();
     let timer: NodeJS.Timeout | null = null;
     try {

@@ -26,6 +26,7 @@ import { ScheduleStore, Scheduler, type Schedule } from './schedule.js';
 import { scheduleTools } from './tools/schedule.js';
 import { handoffTools } from './tools/handoff.js';
 import { groupTools } from './tools/group.js';
+import { jobTools } from './tools/job.js';
 
 // The core. One front-model turn per incoming message:
 //
@@ -589,6 +590,7 @@ export class Gwen {
       ...(this.memory.enabled ? libraryTools(this.memory) : []),
       ...scheduleTools(this.schedule, target, this.cfg.timeZone),
       ...this.groupTools(),
+      ...(this.clockwork ? jobTools(this.clockwork, target.adapter, target.conversationId, this.cfg.front.model) : []),
     ] as const;
   }
 
