@@ -335,8 +335,10 @@ A profile is one env-style file that switches which models Gwen runs on, so a
 change is one name rather than a dozen variables. Profiles live in
 `$GWEN_PROFILES_DIR` as `<name>.env`; the active one is named on the first line
 of `$GWEN_PROFILE_FILE`. A profile may set only `GWEN_FRONT_*` and
-`GWEN_RESEARCH_*` names — anything else is reported and ignored, so a secret can
-never arrive through this path. Lines are `KEY=VALUE`; blank lines and `#`
+`GWEN_RESEARCH_*` names, plus `TELEGRAM_PEER_MAX_TURNS` (0.14.0, so the
+bot-to-bot cap follows the model) — anything else is reported and ignored, so a
+secret can never arrive through this path. A profile value overrides the
+Deployment's env. Lines are `KEY=VALUE`; blank lines and `#`
 comments are skipped, and an empty value means "use the default".
 
 ```sh
