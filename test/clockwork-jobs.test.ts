@@ -238,3 +238,18 @@ test('recordCall adds one call to the active job, keeping the requested model', 
     assert.deepEqual(done.body.usage.tokens, { input: 800, output: 100, cache_read: 1200 });
     await cw.close();
   }));
+
+test('fractional call durations post an integer latency_ms (Clockwork 422s otherwise)', () =>
+  withDir(async (dir) => {
+    const f = fakeFetch({ ...started, 'POST /runs/R1/usage': { body: {} }, 'POST /runs/R1/heartbeat': { body: {} }, 'POST /runs/R1/complete': { body: {} } });
+    const cw = new Clockwork(cfg, dir, 'Gwen', f.impl);
+    await cw.startJob('telegram', 'telegram:-100', 'TDEV-1', 'openrouter/auto-code');
+    cw.recordCall('telegram', 'telegram:-100', 'openrouter/auto-code', { ...call, durationMs: 1234.567 });
+    cw.recordCall('telegram', 'telegram:-100', 'openrouter/auto-code', { ...call, durationMs: 0.4, generationId: 'gen-2' });
+    await cw.beat();
+    await cw.finishJob('telegram', 'telegram:-100', 'complete', 'done');
+    for (const c of f.calls.filter((x) => x.method === 'POST' && x.body?.usage)) {
+      assert.ok(Number.isInteger(c.body.usage.latency_ms), `${c.path}: latency_ms ${c.body.usage.latency_ms} is an integer`);
+    }
+    await cw.close();
+  }));
