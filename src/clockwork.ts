@@ -168,7 +168,8 @@ function usageOf(e: Pick<LedgerEntry, 'model' | 'inputTokens' | 'cachedTokens' |
   return {
     model_requested: e.model,
     tokens: { input: Math.max(0, e.inputTokens - e.cachedTokens), output: e.outputTokens, cache_read: e.cachedTokens },
-    latency_ms: e.durationMs,
+    // Clockwork's latency_ms is an integer (422 otherwise); per-call durations are fractional.
+    latency_ms: Math.max(0, Math.round(e.durationMs)),
     rounds: e.rounds,
     ...(e.costReported ? { cost_reported_usd: e.cost } : {}),
     ...(ids.length === 0 ? {} : { generation_ids: ids }),
@@ -720,7 +721,8 @@ export function generationTracker(
       const id = selfHosted || !payload.responseId ? undefined : payload.responseId;
       onCall({
         model: payload.model,
-        durationMs: payload.durationMs,
+        // performance.now() based, so fractional: whole ms, as every other duration here.
+        durationMs: Math.round(payload.durationMs),
         inputTokens: payload.usage.inputTokens,
         cachedTokens: payload.usage.cachedTokens,
         outputTokens: payload.usage.outputTokens,

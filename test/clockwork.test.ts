@@ -230,6 +230,11 @@ async function fakeClockwork(script: CwScript = () => undefined): Promise<FakeCl
 /** The default answers of the brief. */
 function defaultReply(req: CwRequest, completedRuns: Set<string>): CwReply {
   const path = req.path.split('?')[0] ?? '';
+  // As Clockwork's UsageBody: latency_ms and the token counts are integers.
+  const usage = (req.body as { usage?: { latency_ms?: unknown; rounds?: unknown } } | undefined)?.usage;
+  if (usage && [usage.latency_ms, usage.rounds].some((v) => v !== undefined && !Number.isInteger(v))) {
+    return { status: 422, body: { error: { code: 'validation_failed', message: 'usage: not an integer' } } };
+  }
   const rest = (prefix: string): string | undefined => (path.startsWith(prefix) ? path.slice(prefix.length) : undefined);
   if (req.method === 'GET' && path === '/api/v1/auth/me') {
     return { body: { principal: 'agent', user: null, agent: { id: 'AG1', name: 'gwen' } } };
