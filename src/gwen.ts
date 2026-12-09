@@ -1,5 +1,5 @@
 import { callModel, type OpenRouter } from '@openrouter/agent';
-import { Clockwork, generationTracker, type TurnUsage } from './clockwork.js';
+import { type CallUsage, Clockwork, generationTracker, type TurnUsage } from './clockwork.js';
 import type { ChatAdapter, Incoming, ReplyTarget } from './adapters/types.js';
 import type { Config } from './config.js';
 import { RecentLines, frameJobResult, frameMessage } from './frame.js';
@@ -381,6 +381,19 @@ export class Gwen {
       durationMs: 0,
       generationIds: [] as string[],
     };
+    // The part of cw that a Clockwork job already took call by call
+    // (recordCall): the turn's record() posts only the rest.
+    const toJob = { rounds: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, cost: 0, durationMs: 0, ids: new Set<string>() };
+    const onCall = (call: CallUsage): void => {
+      if (!this.clockwork?.recordCall(target.adapter, target.conversationId, this.cfg.front.model, call)) return;
+      toJob.rounds += 1;
+      toJob.inputTokens += call.inputTokens;
+      toJob.cachedTokens += call.cachedTokens;
+      toJob.outputTokens += call.outputTokens;
+      toJob.cost += call.cost ?? 0;
+      toJob.durationMs += call.durationMs;
+      if (call.generationId !== undefined) toJob.ids.add(call.generationId);
+    };
     const addCalls = (u: Usage, ids: readonly string[], ms: number): void => {
       cw.rounds += u.rounds;
       cw.inputTokens += u.inputTokens;
@@ -402,7 +415,7 @@ export class Gwen {
     // the final one of a run that hit a limit: the tools stay in the request
     // and may not be called.
     const ask = async (directive: string): Promise<string> => {
-      const t = generationTracker(Boolean(this.cfg.front.baseUrl));
+      const t = generationTracker(Boolean(this.cfg.front.baseUrl), onCall);
       const at = Date.now();
       const again = callModel(this.client, {
         ...request,
@@ -428,7 +441,7 @@ export class Gwen {
         })
       : undefined;
     try {
-      const t = generationTracker(Boolean(this.cfg.front.baseUrl));
+      const t = generationTracker(Boolean(this.cfg.front.baseUrl), onCall);
       const run = callModel(this.client, {
         ...request,
         input,
@@ -513,20 +526,31 @@ export class Gwen {
       (record.error ? log.error : log.info)('turn', record);
       // A turn that made no model call records nothing. Recording must never
       // break a turn, so even a thrown error is only a log line.
-      if (this.clockwork && cw.rounds > 0) {
+      // Calls a job took one by one (onCall) are left out here, so none is
+      // counted twice; what remains goes wherever record() sends it.
+      const rest = {
+        rounds: Math.max(0, cw.rounds - toJob.rounds),
+        inputTokens: Math.max(0, cw.inputTokens - toJob.inputTokens),
+        cachedTokens: Math.max(0, cw.cachedTokens - toJob.cachedTokens),
+        outputTokens: Math.max(0, cw.outputTokens - toJob.outputTokens),
+        durationMs: Math.max(0, cw.durationMs - toJob.durationMs),
+        cost: cw.cost === undefined ? undefined : Math.max(0, cw.cost - toJob.cost),
+        generationIds: cw.generationIds.filter((id) => !toJob.ids.has(id)),
+      };
+      if (this.clockwork && rest.rounds > 0) {
         try {
           this.clockwork.record({
             conversationId: target.conversationId,
             adapter: target.adapter,
             model: this.cfg.front.model,
             endedAt: new Date(),
-            durationMs: cw.durationMs,
-            rounds: cw.rounds,
-            inputTokens: cw.inputTokens,
-            cachedTokens: cw.cachedTokens,
-            outputTokens: cw.outputTokens,
-            cost: cw.cost,
-            generationIds: cw.generationIds,
+            durationMs: rest.durationMs,
+            rounds: rest.rounds,
+            inputTokens: rest.inputTokens,
+            cachedTokens: rest.cachedTokens,
+            outputTokens: rest.outputTokens,
+            cost: rest.cost,
+            generationIds: rest.generationIds,
           } satisfies TurnUsage);
         } catch (e) {
           log.error('clockwork: record failed', { error: errText(e) });

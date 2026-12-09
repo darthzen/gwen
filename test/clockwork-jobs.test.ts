@@ -207,3 +207,34 @@ test('a claim that Clockwork refuses leaves no job behind', () =>
     assert.equal(cw.jobs().length, 0);
     await cw.close();
   }));
+
+// 0.15.1: per-call attribution. recordCall is how a turn's model calls reach
+// the job active at the moment each returns.
+const call = { model: 'google/gemini-4-neon', durationMs: 500, inputTokens: 1000, cachedTokens: 600, outputTokens: 50, cost: 0.01, generationId: 'gen-1' };
+
+test('recordCall with no active job takes nothing', () =>
+  withDir(async (dir) => {
+    const f = fakeFetch({});
+    const cw = new Clockwork(cfg, dir, 'Gwen', f.impl);
+    assert.equal(cw.recordCall('telegram', 'telegram:-100', 'openrouter/auto-code', call), false);
+    assert.equal(f.calls.length, 0);
+    await cw.close();
+  }));
+
+test('recordCall adds one call to the active job, keeping the requested model', () =>
+  withDir(async (dir) => {
+    const f = fakeFetch({ ...started, 'POST /runs/R1/usage': { body: {} }, 'POST /runs/R1/complete': { body: {} } });
+    const cw = new Clockwork(cfg, dir, 'Gwen', f.impl);
+    await cw.startJob('telegram', 'telegram:-100', 'TDEV-1', 'openrouter/auto-code');
+    assert.equal(cw.recordCall('telegram', 'telegram:-100', 'openrouter/auto-code', call), true);
+    assert.equal(cw.recordCall('telegram', 'telegram:-100', 'openrouter/auto-code', { ...call, model: 'openai/gpt-6-mini', generationId: 'gen-2', cost: 0.02 }), true);
+    assert.equal(cw.recordCall('telegram', 'telegram:-200', 'openrouter/auto-code', call), false, 'another conversation has no job');
+    await cw.finishJob('telegram', 'telegram:-100', 'complete', 'done');
+    const done = f.calls.find((c) => c.method === 'POST' && c.path === '/runs/R1/complete')!;
+    assert.equal(done.body.usage.rounds, 2);
+    assert.equal(done.body.usage.model_requested, 'openrouter/auto-code');
+    assert.deepEqual(done.body.usage.generation_ids, ['gen-1', 'gen-2']);
+    assert.equal(done.body.usage.cost_reported_usd, 0.03);
+    assert.deepEqual(done.body.usage.tokens, { input: 800, output: 100, cache_read: 1200 });
+    await cw.close();
+  }));

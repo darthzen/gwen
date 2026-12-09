@@ -960,6 +960,113 @@ test('front_turn_records', async () => {
   }
 });
 
+test('job_calls_go_to_the_job_inside_one_turn', async () => {
+  const mod = await clockworkModule();
+  const { Gwen } = await import('../src/gwen.js');
+  const { mkdtempSync: mkd, rmSync: rm } = await import('node:fs');
+  // The claim of TDEV-9 answers run JOBRUN; the chat ledger keeps the default RN1.
+  const fake = await fakeClockwork((req) => {
+    if (req.method === 'GET' && req.path === '/api/v1/tickets/TDEV-9') {
+      return { body: { id: 'T9', ref: 'TDEV-9', title: 'a job', description: 'brief: x', acceptance_criteria: 'ac' } };
+    }
+    if (req.method === 'POST' && req.path === '/api/v1/tickets/TDEV-9/claim') return { status: 201, body: { run: { id: 'JOBRUN' } } };
+    return undefined;
+  });
+  // job_start, one tool call of work, job_finish, then the reply: four calls
+  // in one turn, as Gwen ran TDEV-006 on 2026-12-09.
+  const model = await fakeModel((req) =>
+    req.index === 0
+      ? { calls: [{ name: 'job_start', arguments: { ticket: 'TDEV-9' } }] }
+      : req.index === 1
+        ? { calls: [{ name: 'search_history', arguments: { query: 'lines' } }] }
+        : req.index === 2
+          ? { calls: [{ name: 'job_finish', arguments: { outcome: 'complete', summary: 'done' } }] }
+          : { text: 'Finished TDEV-9.' },
+  );
+  const dataDir = mkd(join(tmpdir(), 'gwen-cw-wiring-'));
+  try {
+    const cwConfigValue: ClockworkConfig = { url: fake.url, token: TOKEN, project: 'AGENTS' };
+    const m = { maxSteps: 8, baseUrl: model.url, apiKey: '', requestTimeoutMs: 5000, idleTimeoutMs: 0 };
+    const cfg = {
+      openrouterKey: 'k',
+      front: { ...m, model: 'fake', maxOutputTokens: 512 },
+      history: { maxChars: 120_000, maxResultChars: 20_000 },
+      handoff: { maxResumes: 3, stallNotes: 0, inputTokens: 0, items: 0 },
+      research: { ...m, model: 'fake', timeoutMs: 1000, maxCostUsd: 1 },
+      jev: { model: 'fake', timeoutMs: 1 },
+      memory: {
+        url: 'http://127.0.0.1:9',
+        key: '',
+        banks: { user: 'u', self: 's' },
+        libraryBank: 'l',
+        prefetchTimeoutMs: 1,
+        prefetchMaxTokens: 1,
+      },
+      web: { searxngUrl: 'http://127.0.0.1:9', firecrawlUrl: 'http://127.0.0.1:9' },
+      mcp: { callTimeoutMs: 1000 },
+      sandbox: null,
+      dataDir,
+      profiles: { dir: '', file: join(dataDir, 'model-profile'), drainMs: 1000 },
+      skillsDir: '',
+      persona: 'You are a test.',
+      personaFile: '',
+      hotReload: false,
+      ownerName: 'Owner',
+      agentName: 'Gwen',
+      timeZone: 'UTC',
+      adapters: ['cli'],
+      buzz: null,
+      telegram: null,
+      clockwork: cwConfigValue,
+    } as unknown as Parameters<typeof Gwen>[0];
+    const gwen = new Gwen(cfg);
+    const adapter = {
+      name: 'cli',
+      start: async () => {},
+      send: async () => {},
+      typing: () => () => {},
+      stop: async () => {},
+    };
+    gwen.register(adapter as never);
+    try {
+      gwen.deliverScheduled({
+        id: 's1',
+        name: 'count',
+        cron: '* * * * *',
+        prompt: 'Count the lines.',
+        target: { adapter: 'cli', conversationId: 'cli:local', replyRef: null },
+        createdAt: new Date(0).toISOString(),
+      });
+      await gwen.idle();
+      await gwen.stop();
+    } finally {
+      /* the ledger file is what the next block reads */
+    }
+    assert.equal(model.requests.length, 4, 'job_start, work, job_finish, reply');
+    // The two calls made while the job was active went to its run, at job_finish.
+    const jobDone = fake.requests.find((r) => shaped(r) === 'POST /api/v1/runs/JOBRUN/complete');
+    assert.ok(jobDone, 'job_finish completed the job run');
+    assert.equal((jobDone!.body as { usage: { rounds: number } }).usage.rounds, 2, 'the job run holds the calls made while it was active');
+    // The turn's record() persisted the ledger. A Clockwork on the same data
+    // dir reads it back and flushes it, which is the deterministic way to wait
+    // for the post: the turn itself never awaits one.
+    const reader = makeClockwork(mod, dataDir, fake.url, fetch);
+    try {
+      await reader.flush();
+      const complete = fake.requests.find((r) => shaped(r) === 'POST /api/v1/runs/RN1/complete');
+      assert.ok(complete, 'the chat ledger posted the rest of the turn');
+      const usage = (complete!.body as { usage: { rounds: number } }).usage;
+      assert.equal(usage.rounds, 2, 'the chat ledger holds the job_start call and the reply, not the job\'s calls');
+    } finally {
+      await reader.close();
+    }
+  } finally {
+    rm(dataDir, { recursive: true, force: true });
+    await model.close();
+    await fake.close();
+  }
+});
+
 // GWEN-RUNS-FIX job C, defect 1: a turn whose send fails must count its main
 // run's usage once, not twice. Built like front_turn_records: one tool call
 // then an answer (two model requests), but the adapter's send rejects on the

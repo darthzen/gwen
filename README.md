@@ -437,6 +437,13 @@ that Clockwork abandoned meanwhile is marked, its usage is still posted, and
 `job_finish` reports `abandoned: true`; the ticket goes back to `open` and can
 be claimed again.
 
+Usage is attributed per model call (0.15.1): each call goes to the job active
+when it returns. The call that asks for `job_start` stays on the chat ticket;
+every call from then on, up to and including the one that asks for
+`job_finish`, goes to the job, even when all of them fall in one turn. Before
+0.15.1 a turn's usage was attributed when the turn ended, so a job started and
+finished inside one turn was posted with no usage at all.
+
 ## Long tasks: handoff, clear, resume
 
 A task that needs more than one run's budget carries itself on. The host watches each front-model run and stops it at the first limit reached:
