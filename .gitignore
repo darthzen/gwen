@@ -9,3 +9,6 @@ assets/
 previews/
 scripts/
 .DS_Store
+
+# iCloud conflict copies
+* 2.*
