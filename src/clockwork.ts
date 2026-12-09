@@ -17,6 +17,8 @@ import { log, errText } from './log.js';
 // job_finish. One active job per conversation. Jobs persist in
 // clockwork/jobs.json, so a restart resumes heartbeats; a run Clockwork
 // abandoned meanwhile (no heartbeat for 120 s) is reported, never hidden.
+// 0.15.1: usage reaches a job call by call (recordCall), because job_start
+// and job_finish run inside a turn and its end is too late to tell.
 //
 // Nothing here may hold up a reply: record() is synchronous and only writes a
 // local ledger, the flush that talks to Clockwork runs on its own, and every
@@ -100,6 +102,19 @@ export interface TurnUsage {
   cost?: number;
   /** Response ids of this turn's model calls; [] for a self-hosted model. */
   generationIds: string[];
+}
+
+/** One model call's usage, as the SDK's PostModelCall hook reports it. */
+export interface CallUsage {
+  /** The model that served the call (for a router, the routed model). */
+  model: string;
+  durationMs: number;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  cost?: number;
+  /** Undefined for a self-hosted model, which sends no OpenRouter generation id. */
+  generationId?: string;
 }
 
 /** One (UTC day, adapter, conversation) of accumulation. */
@@ -394,21 +409,7 @@ export class Clockwork {
     try {
       const job = this.jobFor(u.adapter, u.conversationId);
       if (job) {
-        job.model = u.model;
-        job.rounds += u.rounds;
-        job.inputTokens += u.inputTokens;
-        job.cachedTokens += u.cachedTokens;
-        job.outputTokens += u.outputTokens;
-        job.durationMs += u.durationMs;
-        if (u.cost !== undefined) {
-          job.cost += u.cost;
-          job.costReported = true;
-        }
-        for (const id of u.generationIds) if (!job.generationIds.includes(id)) job.generationIds.push(id);
-        job.version += 1;
-        job.dirty = true;
-        this.saveJobs();
-        if (!this.closed) setImmediate(() => void this.flush());
+        this.addToJob(job, u);
         return;
       }
       const day = u.endedAt.toISOString().slice(0, 10);
@@ -458,6 +459,57 @@ export class Clockwork {
       if (!this.closed) setImmediate(() => void this.flush());
     } catch (err) {
       log.error('clockwork: post failed', { label: 'record', error: errText(err) });
+    }
+  }
+
+  /** Add usage to a job, persist the job list and schedule a flush. */
+  private addToJob(job: ActiveJob, u: Omit<TurnUsage, 'conversationId' | 'adapter' | 'endedAt'>): void {
+    job.model = u.model;
+    job.rounds += u.rounds;
+    job.inputTokens += u.inputTokens;
+    job.cachedTokens += u.cachedTokens;
+    job.outputTokens += u.outputTokens;
+    job.durationMs += u.durationMs;
+    if (u.cost !== undefined) {
+      job.cost += u.cost;
+      job.costReported = true;
+    }
+    for (const id of u.generationIds) if (!job.generationIds.includes(id)) job.generationIds.push(id);
+    job.version += 1;
+    job.dirty = true;
+    this.saveJobs();
+    if (!this.closed) setImmediate(() => void this.flush());
+  }
+
+  /**
+   * Attribute one model call to the job active in its conversation at the
+   * moment the call returns (0.15.1). job_start and job_finish run as tools
+   * inside a turn, so a turn's end is too late to tell which of its calls
+   * belonged to the job: the call that asks for job_start is not the job's,
+   * every call from then until the one that asks for job_finish is. Returns
+   * true when a job took the call; the caller then leaves it out of the
+   * turn's record(). Synchronous and never throws.
+   */
+  recordCall(adapter: string, conversationId: string, requestedModel: string, call: CallUsage): boolean {
+    try {
+      const job = this.jobFor(adapter, conversationId);
+      if (!job) return false;
+      // model_requested stays the configured model; Clockwork learns the
+      // routed one from the generation id.
+      this.addToJob(job, {
+        model: requestedModel,
+        durationMs: call.durationMs,
+        rounds: 1,
+        inputTokens: call.inputTokens,
+        cachedTokens: call.cachedTokens,
+        outputTokens: call.outputTokens,
+        ...(call.cost === undefined ? {} : { cost: call.cost }),
+        generationIds: call.generationId === undefined ? [] : [call.generationId],
+      });
+      return true;
+    } catch (err) {
+      log.error('clockwork: post failed', { label: 'recordCall', error: errText(err) });
+      return false;
     }
   }
 
@@ -644,7 +696,10 @@ export class Clockwork {
  * nothing, because a self-hosted server sends no OpenRouter generation id.
  * Pass `hooks` to callModel; the SDK emits PostModelCall once per model call.
  */
-export function generationTracker(selfHosted: boolean): {
+export function generationTracker(
+  selfHosted: boolean,
+  onCall?: (call: CallUsage) => void,
+): {
   hooks: HooksManager;
   ids: string[];
   add(id: string | undefined): void;
@@ -657,6 +712,22 @@ export function generationTracker(selfHosted: boolean): {
     ids.push(id);
   };
   const hooks = new HooksManager();
-  hooks.on('PostModelCall', { handler: (payload) => add(payload.responseId) });
+  hooks.on('PostModelCall', {
+    handler: (payload) => {
+      add(payload.responseId);
+      // A call the SDK reports without usage stays in the turn's totals.
+      if (!onCall || !payload.usage) return;
+      const id = selfHosted || !payload.responseId ? undefined : payload.responseId;
+      onCall({
+        model: payload.model,
+        durationMs: payload.durationMs,
+        inputTokens: payload.usage.inputTokens,
+        cachedTokens: payload.usage.cachedTokens,
+        outputTokens: payload.usage.outputTokens,
+        ...(payload.usage.cost === undefined ? {} : { cost: payload.usage.cost }),
+        ...(id === undefined ? {} : { generationId: id }),
+      });
+    },
+  });
   return { hooks, ids, add };
 }
