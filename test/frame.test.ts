@@ -84,3 +84,10 @@ test('a job result says where its report was filed, or that filing failed', () =
   assert.match(frameJobResult({ ...base, library: { filedAs: 'adhd' } }, 'Rick'), /filed under topic "adhd"/);
   assert.match(frameJobResult({ ...base, library: { error: 'HTTP 500' } }, 'Rick'), /FAILED \(HTTP 500\)/);
 });
+
+test('the channel line is in the context block only when the adapter gives one', () => {
+  const base = { senderName: 'Rick', text: 'hi', memories: [], routing: routed({}), now: new Date('2026-12-10T18:00:00Z'), timeZone: 'America/Chicago' };
+  assert.doesNotMatch(frameMessage(base), /channel:/);
+  const spoken = frameMessage({ ...base, channelNote: 'spoken aloud through the voice avatar.' });
+  assert.match(spoken, /\nchannel: spoken aloud through the voice avatar\.\nrouting:/);
+});

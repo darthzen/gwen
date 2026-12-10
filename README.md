@@ -47,6 +47,24 @@ chat, and in at most one group (see "Telegram group" below). Adapters can run to
 conversation keeps its own history, and her memory is shared across all of
 them. No secret belongs in this repository.
 
+### Voice
+
+`GWEN_ADAPTERS=telegram,voice` adds a spoken interface (the talking avatar) to
+the same agent. It is not a second bot: a spoken turn runs in the owner's
+private conversation on the chat adapter, so speech and chat share one history,
+one memory and one queue. `GWEN_VOICE_TOKEN` is required; `GWEN_VOICE_PORT`
+defaults to 8090.
+
+    POST /turn   Authorization: Bearer $GWEN_VOICE_TOKEN   {"text": "what was heard"}
+
+The answer is newline-delimited JSON, written as it happens: `{"type":"holding","text":…}`
+when the turn's first tool call begins and nothing has been said yet (lines from
+`GWEN_VOICE_HOLDING_LINES`, separated by `|`; empty turns it off),
+`{"type":"say","text":…}` for each thing to speak, then `{"type":"done"}`. The
+model is told the turn is spoken, so it answers in a few short plain sentences.
+Anything sent when nobody is listening any more (the caller hung up, a research
+result arrives later) goes to the owner's private chat instead.
+
 ### Telegram group
 
 Two instances of this codebase (Gwen and Alice) can share one Telegram group

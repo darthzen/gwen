@@ -120,6 +120,14 @@ export interface BuzzConfig {
   ownerPubkey: string;
 }
 
+export interface VoiceConfig {
+  port: number;
+  /** Bearer token a caller must present. */
+  token: string;
+  /** Said, in turn, when a spoken turn starts calling tools before she has answered. Empty says nothing. */
+  holdingLines: string[];
+}
+
 export interface TelegramConfig {
   /** The bot's token from @BotFather. */
   token: string;
@@ -180,6 +188,8 @@ export interface Config {
   buzz: BuzzConfig | null;
   /** Present only when the telegram adapter is enabled. */
   telegram: TelegramConfig | null;
+  /** Present only when the voice adapter is enabled. */
+  voice: VoiceConfig | null;
   /** Present only when both CLOCKWORK_URL and CLOCKWORK_TOKEN are set and non-blank. */
   clockwork: ClockworkConfig | null;
 }
@@ -367,6 +377,16 @@ export function loadConfig(): Config {
           peers: list('TELEGRAM_PEERS', '').map((id) => telegramId('TELEGRAM_PEERS', id)),
           peerMaxTurns: positive('TELEGRAM_PEER_MAX_TURNS', 6),
           peerMinIntervalMs: number('TELEGRAM_PEER_MIN_INTERVAL_MS', 5_000),
+        }
+      : null,
+    voice: adapters.includes('voice')
+      ? {
+          port: number('GWEN_VOICE_PORT', 8090),
+          token: text('GWEN_VOICE_TOKEN'),
+          holdingLines: text('GWEN_VOICE_HOLDING_LINES', 'Let me check.|One moment.|Give me a second.|Let me look.')
+            .split('|')
+            .map((line) => line.trim())
+            .filter(Boolean),
         }
       : null,
     clockwork: clockworkConfig(),

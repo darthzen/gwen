@@ -183,6 +183,7 @@ export class Gwen {
       routing,
       now: new Date(),
       timeZone: this.cfg.timeZone,
+      channelNote: message.channelNote,
     });
     // A task waiting to resume: show this turn its note. A queued resume stays
     // queued behind this turn; a note stopped at the limit is used up here.
@@ -443,6 +444,18 @@ export class Gwen {
       : undefined;
     try {
       const t = generationTracker(Boolean(this.cfg.front.baseUrl), onCall);
+      if (adapter.working) {
+        // An adapter that speaks says a holding line when the work starts.
+        t.hooks.on('PreToolUse', {
+          handler: () => {
+            try {
+              adapter.working?.(target.conversationId, target.replyRef);
+            } catch (e) {
+              log.warn('adapter.working failed', { adapter: target.adapter, error: errText(e) });
+            }
+          },
+        });
+      }
       const run = callModel(this.client, {
         ...request,
         input,

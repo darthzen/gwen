@@ -32,6 +32,8 @@ export interface MessageFrame {
   routing: Routing;
   now: Date;
   timeZone: string;
+  /** How the message arrived, when the adapter says so. */
+  channelNote?: string;
 }
 
 /** A message from a person, with the context block the persona describes. */
@@ -39,6 +41,7 @@ export function frameMessage(f: MessageFrame): string {
   return [
     '<context machine-generated="true">',
     `now: ${formatNow(f.now, f.timeZone)}`,
+    ...(f.channelNote ? [`channel: ${f.channelNote}`] : []),
     `routing: ${formatRouting(f.routing)}`,
     'memory:',
     formatMemories(f.memories),

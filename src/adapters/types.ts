@@ -27,6 +27,11 @@ export interface Incoming {
    * `text` carries a prefix. Absent means `text` is read as it is.
    */
   command?: string;
+  /**
+   * How this message arrived, when the model needs to know to answer well
+   * (spoken aloud, say). Shown to it as the `channel:` line of the context block.
+   */
+  channelNote?: string;
 }
 
 export interface ChatAdapter {
@@ -36,6 +41,8 @@ export interface ChatAdapter {
   /** Show a typing indicator until the returned function is called. */
   typing(conversationId: string, replyRef: unknown): () => void;
   stop(): Promise<void>;
+  /** Only for adapters that say something while she works: the turn's model has just called a tool. */
+  working?(conversationId: string, replyRef: unknown): void;
   /** Only for adapters with a shared group: post there unprompted, e.g. to announce an action. */
   groupPost?(text: string): Promise<void>;
   /**

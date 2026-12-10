@@ -1,6 +1,7 @@
 import { BuzzAdapter } from './adapters/buzz/adapter.js';
 import { CliAdapter } from './adapters/cli.js';
 import { TelegramAdapter } from './adapters/telegram/adapter.js';
+import { VoiceAdapter } from './adapters/voice.js';
 import type { ChatAdapter } from './adapters/types.js';
 import { join } from 'node:path';
 import { loadConfig, type Config } from './config.js';
@@ -24,6 +25,7 @@ const ADAPTERS: Record<string, (cfg: Config) => ChatAdapter> = {
   // loadConfig fills cfg.buzz and cfg.telegram whenever that adapter is enabled.
   buzz: (cfg) => new BuzzAdapter(cfg.buzz!, cfg.ownerName),
   telegram: (cfg) => new TelegramAdapter(cfg.telegram!, cfg.ownerName, cfg.agentName),
+  voice: (cfg) => new VoiceAdapter(cfg.voice!, cfg.ownerName),
 };
 
 function createAdapter(name: string, cfg: Config): ChatAdapter {
@@ -48,6 +50,11 @@ async function main(): Promise<void> {
   const cfg = loadConfig();
   const gwen = new Gwen(cfg);
   const adapters = cfg.adapters.map((name) => createAdapter(name, cfg));
+  // A spoken turn belongs to the owner's private chat, wherever that is: one
+  // conversation, whichever interface they used.
+  for (const adapter of adapters) {
+    if (adapter instanceof VoiceAdapter) adapter.linkOwner(adapters.find((a) => a !== adapter && a.ownerPost));
+  }
 
   for (const adapter of adapters) {
     gwen.register(adapter);
