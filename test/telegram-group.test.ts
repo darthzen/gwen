@@ -267,3 +267,53 @@ test('group_post reports a failed post to the model instead of throwing', async 
   });
   assert.match((await (bad as any).function.execute({ text: 'x' })).error, /TELEGRAM_GROUP_ID/);
 });
+
+test('ownerPost reaches the owner privately, and their next private message carries what was sent', async () => {
+  const t = await running();
+  assert.equal(t.adapter.ownerConversation(), `telegram:${OWNER}`);
+  assert.equal(await t.adapter.ownerPost('The render finished. Two frames need a second look.'), `telegram:${OWNER}`);
+  const post = t.sent.find((s) => s.method === 'sendMessage')!;
+  assert.equal(post.body.chat_id, OWNER);
+  assert.equal(post.body.reply_parameters, undefined);
+
+  // A command passes untouched; the lines wait for the next real message.
+  t.deliver({ message_id: 60, from: owner, chat: { id: OWNER, type: 'private' }, text: '/profile' });
+  await until(() => t.got.length === 1);
+  assert.equal(t.got[0]!.text, '/profile');
+
+  t.deliver({ message_id: 61, from: owner, chat: { id: OWNER, type: 'private' }, text: 'which two?' });
+  await until(() => t.got.length === 2);
+  assert.match(t.got[1]!.text, /You messaged Rick here unprompted since they last wrote/);
+  assert.match(t.got[1]!.text, /- The render finished\. Two frames need a second look\./);
+  assert.match(t.got[1]!.text, /which two\?$/);
+
+  t.deliver({ message_id: 62, from: owner, chat: { id: OWNER, type: 'private' }, text: 'thanks' });
+  await until(() => t.got.length === 3);
+  assert.equal(t.got[2]!.text, 'thanks');
+  await t.adapter.stop();
+});
+
+test('ownerPost with a username owner works only once the owner has written privately', async () => {
+  const t = await running({ ...cfg, owner: 'darthzen42' });
+  assert.equal(t.adapter.ownerConversation(), undefined);
+  await assert.rejects(t.adapter.ownerPost('x'), /private chat is not known yet/);
+  t.deliver({ message_id: 70, from: owner, chat: { id: OWNER, type: 'private' }, text: 'hello' });
+  await until(() => t.got.length === 1);
+  assert.equal(await t.adapter.ownerPost('now it works'), `telegram:${OWNER}`);
+  await t.adapter.stop();
+});
+
+test('tell_<owner> is named for the owner and reports a failed send to the model', async () => {
+  const { ownerTools, ownerToolName } = await import('../src/tools/owner.js');
+  assert.equal(ownerToolName('Rick'), 'tell_rick');
+  assert.equal(ownerToolName('Mary Ann'), 'tell_mary_ann');
+  const sent: string[] = [];
+  const [ok] = ownerTools('Rick', async (text) => void sent.push(text));
+  assert.equal((ok as any).function.name, 'tell_rick');
+  assert.deepEqual(await (ok as any).function.execute({ text: 'done' }), { sent: true });
+  assert.deepEqual(sent, ['done']);
+  const [bad] = ownerTools('Rick', async () => {
+    throw new Error('private chat is not known yet');
+  });
+  assert.match((await (bad as any).function.execute({ text: 'x' })).error, /not known yet/);
+});

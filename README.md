@@ -77,6 +77,13 @@ is private-chat only, and a message from any group is logged once with its
   that is exactly `NO_REPLY` is not posted, so the model can choose silence.
 - The `group_post` tool posts in the group unprompted, e.g. to announce a
   change to a shared resource before making it.
+- The `tell_<owner>` tool (`tell_rick`) sends the owner a private message
+  unprompted, from a group turn, a job or a schedule. The group is for the
+  bots; the owner is reached directly. Nothing is mirrored: the bot chooses
+  what to send. The owner's next private message carries what was sent, so
+  the private conversation can follow up on it. With a numeric
+  `TELEGRAM_OWNER` it works from the first turn; with a username, once the
+  owner has written to the bot privately.
 
 The group conversation has its own history, separate from the private chat.
 Bots in a group only see each other's messages when Bot-to-Bot Communication

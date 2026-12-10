@@ -38,6 +38,13 @@ export interface ChatAdapter {
   stop(): Promise<void>;
   /** Only for adapters with a shared group: post there unprompted, e.g. to announce an action. */
   groupPost?(text: string): Promise<void>;
+  /**
+   * Only for adapters where the owner has a private chat: message the owner
+   * there unprompted. Resolves to the conversation the message went to.
+   */
+  ownerPost?(text: string): Promise<string>;
+  /** The owner's private conversation, when the adapter knows it yet. */
+  ownerConversation?(): string | undefined;
   /** Only for adapters whose input can run out: resolves when it has. */
   ended?(): Promise<void>;
 }

@@ -26,6 +26,7 @@ import { ScheduleStore, Scheduler, type Schedule } from './schedule.js';
 import { scheduleTools } from './tools/schedule.js';
 import { handoffTools } from './tools/handoff.js';
 import { groupTools } from './tools/group.js';
+import { ownerTools } from './tools/owner.js';
 import { jobTools } from './tools/job.js';
 
 // The core. One front-model turn per incoming message:
@@ -614,6 +615,7 @@ export class Gwen {
       ...(this.memory.enabled ? libraryTools(this.memory) : []),
       ...scheduleTools(this.schedule, target, this.cfg.timeZone),
       ...this.groupTools(),
+      ...this.ownerTools(target),
       ...(this.clockwork ? jobTools(this.clockwork, target.adapter, target.conversationId, this.cfg.front.model) : []),
     ] as const;
   }
@@ -628,6 +630,22 @@ export class Gwen {
       await adapter.groupPost!(text);
       this.record(target, botSpeaker(this.cfg), text, new Date());
       this.recent.add(target.conversationId, botSpeaker(this.cfg), text);
+    });
+  }
+
+  /**
+   * tell_<owner>, when the telegram adapter can reach the owner's private chat
+   * and this turn is not already that chat.
+   */
+  private ownerTools(turn: ReplyTarget): ReturnType<typeof ownerTools> | readonly [] {
+    const adapter = this.adapters.get('telegram');
+    if (!adapter?.ownerPost) return [];
+    if (adapter.ownerConversation?.() === turn.conversationId) return [];
+    return ownerTools(this.cfg.ownerName, async (text) => {
+      const conversationId = await adapter.ownerPost!(text);
+      const target: ReplyTarget = { adapter: 'telegram', conversationId, replyRef: null };
+      this.record(target, botSpeaker(this.cfg), text, new Date());
+      this.recent.add(conversationId, botSpeaker(this.cfg), text);
     });
   }
 }

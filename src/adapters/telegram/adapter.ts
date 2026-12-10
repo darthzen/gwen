@@ -32,6 +32,8 @@ const NO_REPLY = 'NO_REPLY';
 const TEXT_ONLY = 'I can only read text here for now.';
 
 const conversationOf = (chatId: number) => `telegram:${chatId}`;
+/** Unprompted messages kept as context for the owner's next private message. */
+const UNPROMPTED_KEPT = 10;
 
 const User = z.object({
   id: z.number(),
@@ -74,6 +76,10 @@ export class TelegramAdapter implements ChatAdapter {
   /** Senders and chats already reported in the log as refused. */
   private refused = new Set<string>();
   private me = { id: 0, username: '' };
+  /** The owner's private chat, when TELEGRAM_OWNER is a username: learned from their first private message. */
+  private ownerChat: number | undefined;
+  /** What ownerPost sent since the owner last wrote privately: context for their next message there. */
+  private unprompted: string[] = [];
   private gate: GroupGate;
   private api: BotApi;
 
@@ -130,6 +136,32 @@ export class TelegramAdapter implements ChatAdapter {
   async groupPost(text: string): Promise<void> {
     if (this.cfg.groupId === null) throw new Error('no group is configured (TELEGRAM_GROUP_ID)');
     await this.send(conversationOf(this.cfg.groupId), text, { chatId: this.cfg.groupId } satisfies TelegramReplyRef);
+  }
+
+  /**
+   * Message the owner in their private chat unprompted. A user's private chat
+   * id is their user id, so a numeric TELEGRAM_OWNER is enough; a username
+   * works once the owner has written to this bot privately.
+   */
+  async ownerPost(text: string): Promise<string> {
+    const chatId = this.ownerChatId();
+    if (chatId === undefined) {
+      throw new Error(`${this.ownerName}'s private chat is not known yet: TELEGRAM_OWNER is a username and they have not written here since the last restart`);
+    }
+    const conversationId = conversationOf(chatId);
+    await this.send(conversationId, text, { chatId } satisfies TelegramReplyRef);
+    this.unprompted.push(text);
+    if (this.unprompted.length > UNPROMPTED_KEPT) this.unprompted.shift();
+    return conversationId;
+  }
+
+  ownerConversation(): string | undefined {
+    const chatId = this.ownerChatId();
+    return chatId === undefined ? undefined : conversationOf(chatId);
+  }
+
+  private ownerChatId(): number | undefined {
+    return /^\d+$/.test(this.cfg.owner) ? Number(this.cfg.owner) : this.ownerChat;
   }
 
   typing(_conversationId: string, replyRef: unknown): () => void {
@@ -192,7 +224,17 @@ export class TelegramAdapter implements ChatAdapter {
       );
       return;
     }
-    this.onMessage({ conversationId, replyRef, text: message.text, senderName: this.ownerName });
+    this.ownerChat = chat.id;
+    // The private conversation never saw what ownerPost sent from another
+    // turn, so the owner's next message carries it. A chat command goes
+    // through untouched and the lines wait for the message after it.
+    let text = message.text;
+    if (this.unprompted.length && !text.startsWith('/')) {
+      const sent = this.unprompted.map((l) => `- ${l}`).join('\n');
+      text = `[You messaged ${this.ownerName} here unprompted since they last wrote:]\n${sent}\n\n${text}`;
+      this.unprompted = [];
+    }
+    this.onMessage({ conversationId, replyRef, text, senderName: this.ownerName });
   }
 
   private receiveGroup(message: Message, from: NonNullable<Message['from']>): void {
