@@ -13,7 +13,8 @@ import type { ChatAdapter, Incoming } from './types.js';
 //   POST /turn   Authorization: Bearer <GWEN_VOICE_TOKEN>   {"text": "..."}
 //
 // answers with newline-delimited JSON, one object per line, as it happens:
-//   {"type":"holding","text":"Let me check."}   the first tool call began and nothing was said yet
+//   {"type":"holding","text":"Let me check."}   nothing was said yet and either the first tool call
+//                                               began, or the turn has been silent for holdAfterMs
 //   {"type":"say","text":"..."}                 something to speak
 //   {"type":"done"}                             the turn is over
 //
@@ -35,6 +36,8 @@ interface OpenTurn {
   res: ServerResponse;
   /** Something has been spoken in this turn. */
   said: boolean;
+  /** Fires the holding line for a turn that stays silent without calling a tool. */
+  timer?: NodeJS.Timeout;
 }
 
 /** The conversation a spoken turn uses when no chat adapter knows the owner's. */
@@ -56,6 +59,7 @@ export class VoiceAdapter implements ChatAdapter {
   private turns = new Map<number, OpenTurn>();
   private nextTurn = 1;
   private nextLine = 0;
+  private nextThinking = 0;
   private link: OwnerLink | undefined;
 
   constructor(
@@ -113,8 +117,21 @@ export class VoiceAdapter implements ChatAdapter {
       'x-accel-buffering': 'no',
     });
     res.flushHeaders();
-    this.turns.set(turn, { res, said: false });
-    res.on('close', () => this.turns.delete(turn));
+    const open: OpenTurn = { res, said: false };
+    // A turn with no tool call can still take seconds (recall, routing, one long
+    // model call), and silence that long reads as a dead line.
+    if (this.cfg.holdAfterMs > 0 && this.cfg.thinkingLines.length > 0) {
+      open.timer = setTimeout(() => {
+        if (open.said) return;
+        open.said = true;
+        write(res, { type: 'holding', text: this.cfg.thinkingLines[this.nextThinking++ % this.cfg.thinkingLines.length] });
+      }, this.cfg.holdAfterMs);
+    }
+    this.turns.set(turn, open);
+    res.on('close', () => {
+      clearTimeout(open.timer);
+      this.turns.delete(turn);
+    });
     onMessage({
       conversationId: this.link?.ownerConversation?.() ?? VOICE_CONVERSATION,
       replyRef: { turn } satisfies VoiceReplyRef,
@@ -139,6 +156,7 @@ export class VoiceAdapter implements ChatAdapter {
     const open = this.open(replyRef);
     if (open) {
       open.said = true;
+      clearTimeout(open.timer);
       write(open.res, { type: 'say', text });
       return;
     }
@@ -151,6 +169,7 @@ export class VoiceAdapter implements ChatAdapter {
     const open = this.open(replyRef);
     if (!open || open.said || this.cfg.holdingLines.length === 0) return;
     open.said = true;
+    clearTimeout(open.timer);
     write(open.res, { type: 'holding', text: this.cfg.holdingLines[this.nextLine++ % this.cfg.holdingLines.length] });
   }
 
@@ -161,13 +180,17 @@ export class VoiceAdapter implements ChatAdapter {
       const open = this.open(replyRef);
       if (!open || turn === undefined) return;
       this.turns.delete(turn);
+      clearTimeout(open.timer);
       write(open.res, { type: 'done' });
       open.res.end();
     };
   }
 
   async stop(): Promise<void> {
-    for (const open of this.turns.values()) open.res.end();
+    for (const open of this.turns.values()) {
+      clearTimeout(open.timer);
+      open.res.end();
+    }
     this.turns.clear();
     const server = this.server;
     if (!server) return;

@@ -126,6 +126,9 @@ export interface VoiceConfig {
   token: string;
   /** Said, in turn, when a spoken turn starts calling tools before she has answered. Empty says nothing. */
   holdingLines: string[];
+  /** A turn silent this long, tool call or not, gets a line from thinkingLines. 0 turns it off. */
+  holdAfterMs: number;
+  thinkingLines: string[];
 }
 
 export interface TelegramConfig {
@@ -384,6 +387,11 @@ export function loadConfig(): Config {
           port: number('GWEN_VOICE_PORT', 8090),
           token: text('GWEN_VOICE_TOKEN'),
           holdingLines: text('GWEN_VOICE_HOLDING_LINES', 'Let me check.|One moment.|Give me a second.|Let me look.')
+            .split('|')
+            .map((line) => line.trim())
+            .filter(Boolean),
+          holdAfterMs: number('GWEN_VOICE_HOLD_AFTER_MS', 2000),
+          thinkingLines: text('GWEN_VOICE_THINKING_LINES', 'Hmm, give me a moment.|Let me think.|One second.|Hold on.')
             .split('|')
             .map((line) => line.trim())
             .filter(Boolean),

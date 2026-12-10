@@ -3,10 +3,10 @@ import { test } from 'node:test';
 import { VOICE_CONVERSATION, VoiceAdapter, type OwnerLink } from '../src/adapters/voice.js';
 import type { Incoming } from '../src/adapters/types.js';
 
-const cfg = { port: 0, token: 'secret-token', holdingLines: ['Let me check.', 'One moment.'] };
+const cfg = { port: 0, token: 'secret-token', holdingLines: ['Let me check.', 'One moment.'], holdAfterMs: 0, thinkingLines: ['Let me think.'] };
 
-async function started(link?: OwnerLink, lines = cfg.holdingLines) {
-  const adapter = new VoiceAdapter({ ...cfg, holdingLines: lines }, 'Rick');
+async function started(link?: OwnerLink, lines = cfg.holdingLines, holdAfterMs = 0) {
+  const adapter = new VoiceAdapter({ ...cfg, holdingLines: lines, holdAfterMs }, 'Rick');
   adapter.linkOwner(link);
   const got: Incoming[] = [];
   await adapter.start((m) => got.push(m));
@@ -107,6 +107,43 @@ test('requests are refused without the token, with a bad body, or on another pat
     assert.equal((await fetch(`${url}/other`)).status, 404);
     assert.equal((await fetch(`${url}/healthz`)).status, 200);
     assert.equal(got.length, 0);
+  } finally {
+    await adapter.stop();
+  }
+});
+
+test('a turn that stays silent gets a line even with no tool call, and only one', async () => {
+  const { adapter, got, turn } = await started(undefined, cfg.holdingLines, 30);
+  try {
+    const pending = turn('what is your favourite colour?');
+    while (got.length === 0) await new Promise((r) => setTimeout(r, 5));
+    const m = got[0]!;
+    const stop = adapter.typing(m.conversationId, m.replyRef);
+    await new Promise((r) => setTimeout(r, 80));
+    adapter.working(m.conversationId, m.replyRef);
+    await adapter.send(m.conversationId, 'Deep green.', m.replyRef);
+    stop();
+    assert.deepEqual(await events(await pending), [
+      { type: 'holding', text: 'Let me think.' },
+      { type: 'say', text: 'Deep green.' },
+      { type: 'done' },
+    ]);
+  } finally {
+    await adapter.stop();
+  }
+});
+
+test('a quick answer beats the silence timer', async () => {
+  const { adapter, got, turn } = await started(undefined, cfg.holdingLines, 60);
+  try {
+    const pending = turn('hi');
+    while (got.length === 0) await new Promise((r) => setTimeout(r, 5));
+    const m = got[0]!;
+    const stop = adapter.typing(m.conversationId, m.replyRef);
+    await adapter.send(m.conversationId, 'Hi.', m.replyRef);
+    await new Promise((r) => setTimeout(r, 100));
+    stop();
+    assert.deepEqual(await events(await pending), [{ type: 'say', text: 'Hi.' }, { type: 'done' }]);
   } finally {
     await adapter.stop();
   }

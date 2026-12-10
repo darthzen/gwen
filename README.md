@@ -59,7 +59,8 @@ defaults to 8090.
 
 The answer is newline-delimited JSON, written as it happens: `{"type":"holding","text":…}`
 when the turn's first tool call begins and nothing has been said yet (lines from
-`GWEN_VOICE_HOLDING_LINES`, separated by `|`; empty turns it off),
+`GWEN_VOICE_HOLDING_LINES`, separated by `|`; empty turns it off), or when the turn has
+been silent for `GWEN_VOICE_HOLD_AFTER_MS` (2000; lines from `GWEN_VOICE_THINKING_LINES`),
 `{"type":"say","text":…}` for each thing to speak, then `{"type":"done"}`. The
 model is told the turn is spoken, so it answers in a few short plain sentences.
 Anything sent when nobody is listening any more (the caller hung up, a research
