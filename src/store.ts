@@ -47,6 +47,17 @@ export interface Job extends ReplyTarget {
 /** History is trimmed to this many items, cut at a user message. */
 export const MAX_ITEMS = 80;
 
+/**
+ * When a conversation goes over a limit it is cut down to this fraction of it,
+ * not to just under it. A cut moves the start of the history, and a prompt
+ * cache holds only an unchanged prefix: trimming to just under the limit made
+ * every later turn cut again, so no turn ever reused the last one's prefix
+ * (measured 2026-12-11 on the local model: 8k of 45k tokens cached, 26 s a
+ * turn, against 2.5 s with the prefix intact). Cutting deeper keeps the start
+ * still for many turns.
+ */
+export const TRIM_TO = 0.6;
+
 /** The limits a stored conversation is held to when no others are given. */
 export const DEFAULT_HISTORY: HistoryConfig = { maxChars: 120_000, maxResultChars: 20_000 };
 
@@ -220,19 +231,27 @@ export function compact(s: ConversationState, limits: HistoryConfig = DEFAULT_HI
   let chars = sizes.reduce((sum, n) => sum + n, 0);
   const users = items.flatMap((item, i) => (item?.role === 'user' ? [i] : []));
   const fits = (from: number, left: number) => items.length - from <= MAX_ITEMS && (limits.maxChars <= 0 || left <= limits.maxChars);
+  const roomy = (from: number, left: number) =>
+    items.length - from <= MAX_ITEMS * TRIM_TO && (limits.maxChars <= 0 || left <= limits.maxChars * TRIM_TO);
   let cut = 0;
   if (!fits(0, chars) && users.length > 0) {
-    // The first user message from which what is left fits, or else the newest one.
+    // The first user message from which what is left is down to TRIM_TO of the
+    // limits; failing that the first from which it fits at all; or else the newest.
     let left = chars;
     let at = 0;
     cut = users[users.length - 1]!;
+    let fitting: number | undefined;
     for (const user of users) {
       while (at < user) left -= sizes[at++]!;
-      if (fits(user, left)) {
-        cut = user;
+      if (fitting === undefined && fits(user, left)) fitting = user;
+      if (roomy(user, left)) {
+        fitting = user;
         break;
       }
     }
+    if (fitting !== undefined) cut = fitting;
+    left = chars;
+    at = 0;
     while (at < cut) left -= sizes[at++]!;
     chars = left;
     items = items.slice(cut);

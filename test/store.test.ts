@@ -4,7 +4,7 @@ import type { ConversationState } from '@openrouter/agent';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MAX_ITEMS, Store, compact, trim, type Compaction } from '../src/store.js';
+import { MAX_ITEMS, Store, TRIM_TO, compact, trim, type Compaction } from '../src/store.js';
 
 function stateOf(roles: string[]): ConversationState {
   return { messages: roles.map((role, i) => ({ role, content: String(i) })) } as unknown as ConversationState;
@@ -21,7 +21,22 @@ test('a long history is cut to start at a user message', () => {
   const history = ['user', 'assistant', 'tool', 'assistant', ...Array(MAX_ITEMS - 2).fill(null).map((_, i) => (i % 2 ? 'assistant' : 'user'))];
   const kept = roles(trim(stateOf(history)));
   assert.equal(kept[0], 'user');
-  assert.equal(kept.length, MAX_ITEMS - 2);
+  // Cut down to TRIM_TO of the limit, not to just under it.
+  assert.equal(kept.length, MAX_ITEMS * TRIM_TO);
+});
+
+test('after a cut the start of the history stays put for the turns that follow', () => {
+  // A prompt cache holds only an unchanged prefix: a cut on every turn means no turn reuses the last one's.
+  const full = Array(MAX_ITEMS + 2).fill(null).map((_, i) => (i % 2 ? 'assistant' : 'user'));
+  let state = trim(stateOf(full));
+  const first = (state.messages as unknown[])[0];
+  for (let turn = 0; turn < 10; turn++) {
+    const grown = { ...state, messages: [...(state.messages as unknown[]), { role: 'user', content: `q${turn}` }, { role: 'assistant', content: `a${turn}` }] } as typeof state;
+    const next = trim(grown);
+    assert.equal(next, grown, `turn ${turn} was cut again`);
+    assert.equal((next.messages as unknown[])[0], first);
+    state = next;
+  }
 });
 
 test('a long history with no user message to cut at is left whole', () => {
@@ -69,9 +84,10 @@ test('a history over the size limit is cut at a user message, never inside a too
   const state = holding([1, 2, 3, 4, 5].flatMap(turn));
   const out = compact(state, { maxChars: 8000, maxResultChars: 0 });
   const items = kept(out.state);
-  assert.equal(items[0]!.content, 'question 4');
-  assert.equal(items.length, 8);
-  assert.equal(out.dropped, 12);
+  // Down to TRIM_TO of the limit: one turn is left, where two would fit under it.
+  assert.equal(items[0]!.content, 'question 5');
+  assert.equal(items.length, 4);
+  assert.equal(out.dropped, 16);
   assert.equal(out.chars, chars(items));
   assert.ok(out.chars <= 8000);
   // Every result that is left still follows its call.
