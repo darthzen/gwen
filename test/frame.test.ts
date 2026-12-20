@@ -4,7 +4,7 @@ import { RecentLines, formatMemories, formatRouting, frameJobResult, frameMessag
 import type { Routing } from '../src/jev.js';
 import type { Job } from '../src/store.js';
 
-const routed = (over: Partial<Routing>): Routing => ({ route: null, picked: null, confidence: 0, ms: 1, ...over });
+const routed = (over: Partial<Routing>): Routing => ({ route: null, picked: null, confidence: 0, bound: false, ms: 1, ...over });
 
 test('memories are labelled by scope and dated when a date is known', () => {
   const text = formatMemories([
