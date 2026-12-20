@@ -2,10 +2,10 @@ import { callModel, type OpenRouter } from '@openrouter/agent';
 import { type CallUsage, Clockwork, generationTracker, type TurnUsage } from './clockwork.js';
 import type { ChatAdapter, Incoming, ReplyTarget } from './adapters/types.js';
 import type { Config } from './config.js';
-import { RecentLines, frameJobResult, frameMessage } from './frame.js';
+import { RecentLines, frameJobResult, frameMessage, frameResearchStarted } from './frame.js';
 import { formatNow } from './transcript.js';
 import { Budget, Handoffs, callsMade, copied, countStall, frameCapped, frameInterrupted, frameResume, handoffDirective, hostNote, nextStep, settleNote, stamp, type Checkpoint, type MadeCall, type Pending, type StopReason } from './handoff.js';
-import { SAME_PROBLEM, routeMessage, sameProblem } from './jev.js';
+import { SAME_PROBLEM, firstTool, refusal, routeMessage, sameProblem, type Routing } from './jev.js';
 import { log, errText } from './log.js';
 import { Hindsight } from './memory.js';
 import { createClient, finish, maxSteps, modelFields, type Usage } from './openrouter.js';
@@ -64,6 +64,15 @@ const EMPTY_REPLY = 'I came back with nothing on that one. Ask me again, or reph
 
 /** One line of the turn log: timings, sizes and outcomes, never message text. */
 type TurnRecord = Record<string, unknown>;
+
+/** A message from a person as Jev routed it, with what the code needs to enforce a bound route. */
+interface Routed {
+  routing: Routing;
+  /** The message as the person wrote it. */
+  text: string;
+  /** The conversation's last lines before the message. */
+  recent: string;
+}
 
 export class Gwen {
   private client: OpenRouter;
@@ -170,9 +179,10 @@ export class Gwen {
   private async answer(target: ReplyTarget, message: Incoming): Promise<void> {
     const started = Date.now();
     this.record(target, message.senderName, message.text, new Date(started));
+    const recent = this.recent.text(target.conversationId);
     const [prefetch, routing] = await Promise.all([
       this.memory.prefetch(message.text),
-      routeMessage(this.cfg.jev, this.cfg.openrouterKey, message.text, this.recent.text(target.conversationId)),
+      routeMessage(this.cfg.jev, this.cfg.openrouterKey, message.text, recent),
     ]);
     this.recent.add(target.conversationId, message.senderName, message.text);
 
@@ -203,10 +213,11 @@ export class Gwen {
       recallError: prefetch.error,
       jevMs: routing.ms,
       route: routing.route,
+      routeBound: routing.bound || undefined,
       jevPicked: routing.picked,
       jevConfidence: routing.confidence,
       jevError: routing.error,
-    });
+    }, undefined, { routing, text: message.text, recent });
   }
 
   /** Hand a settled research job to the front model to relay. */
@@ -306,6 +317,8 @@ export class Gwen {
    * `asOf` is when the turn began: search_history sees nothing later. `from`
    * is the handoff note the input carries, when the turn starts from one, and
    * `resuming` is that note's record when the turn is its automatic resume.
+   * `routed` is a message from a person as Jev routed it: when the route
+   * binds, the tools it rules out are refused and its first step is taken.
    */
   private async respond(
     target: ReplyTarget,
@@ -315,6 +328,7 @@ export class Gwen {
     from: string | undefined,
     record: TurnRecord,
     resuming?: Pending,
+    routed?: Routed,
   ): Promise<boolean> {
     const started = Date.now();
     record.conversationId = target.conversationId;
@@ -456,6 +470,26 @@ export class Gwen {
           },
         });
       }
+      // Jev's route, when it binds: a tool the route rules out is refused
+      // when the model calls it, and so is every tool ahead of the route's
+      // first step. Nothing is asked of the request itself. A forced tool
+      // choice would do it in one round, but llama-server rejects the form
+      // the Responses API gives it (HTTP 400, b12973), and the tools and the
+      // cached prompt prefix stay the same on every route this way.
+      const ran = new Set<string>();
+      if (routed?.routing.bound) {
+        t.hooks.on('PreToolUse', {
+          handler: ({ toolName }) => {
+            const why = refusal(routed.routing, toolName, ran);
+            if (!why) {
+              ran.add(toolName);
+              return;
+            }
+            record.routeRefused = [...((record.routeRefused as string[] | undefined) ?? []), toolName];
+            return { block: why };
+          },
+        });
+      }
       const run = callModel(this.client, {
         ...request,
         input,
@@ -487,7 +521,16 @@ export class Gwen {
         return (sent = true);
       }
 
-      const reply = text || EMPTY_REPLY;
+      let reply = text || EMPTY_REPLY;
+      // A bound route whose first step the model never took: the code takes
+      // it. start_research is the only first step a route has; another would
+      // need its own way of being taken here.
+      const first = routed ? firstTool(routed.routing) : null;
+      if (routed && first && !ran.has(first)) {
+        const job = this.research.start(target, routed.text, routed.recent);
+        Object.assign(record, { routeForced: first, routeForcedJob: job.id });
+        reply = (await ask(frameResearchStarted(job, this.cfg.ownerName))) || EMPTY_REPLY;
+      }
       await send(reply);
       sent = true;
       this.recent.add(target.conversationId, botSpeaker(this.cfg), reply);
