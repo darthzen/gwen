@@ -20,7 +20,10 @@ export function formatMemories(memories: Memory[]): string {
 }
 
 export function formatRouting(routing: Routing): string {
-  if (routing.route) return `Jev routed this as: ${ROUTES[routing.route].hint}`;
+  if (routing.route) {
+    const { hint, rule } = ROUTES[routing.route];
+    return `Jev routed this as: ${hint}${routing.bound ? ` Enforced: ${rule}` : ''}`;
+  }
   const why = routing.error ? 'was unavailable for' : 'had no clear routing for';
   return `Jev ${why} this message; decide the handling yourself.`;
 }
@@ -63,6 +66,18 @@ export function frameJobResult(job: Job, ownerName: string): string {
     outcome,
     '',
     `Relay this to ${ownerName} now: bottom line first, then only what they need, keeping the source URLs for claims they may want to check. If it failed, say so in one line and offer to retry.`,
+  ].join('\n');
+}
+
+/**
+ * Told to the front model when a turn bound to the research route ended
+ * without the research being started, and the code started it.
+ */
+export function frameResearchStarted(job: Job, ownerName: string): string {
+  return [
+    `[machine-generated, not a message from ${ownerName}]`,
+    `Jev routed ${ownerName}'s last message as background research and the code enforces it. You did not start the research, so the code did: job ${job.id}, with the message as its question.`,
+    `Your last reply was not sent. Tell ${ownerName} in one line that the research is running.`,
   ].join('\n');
 }
 

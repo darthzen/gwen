@@ -9,29 +9,56 @@ import { log, errText } from './log.js';
 // one real decision per message is how to handle it, so that is what is asked.
 // The API is alpha: any failure, refusal or unexpected shape yields no route
 // and the turn proceeds without one, saying so in the log.
+//
+// A route Jev is sure of is binding (0.18.0): the code refuses the tools the
+// route rules out, refuses every tool ahead of the one the route makes the
+// first step, and takes that step itself when the model does not. A route Jev
+// is less sure of stays advice.
+
+interface RouteDefinition {
+  /** What Jev judges the message against. */
+  criteria: string;
+  /** What the front model is told when Jev picks the route. */
+  hint: string;
+  /** Tools the code refuses on a turn bound to the route. */
+  refuses?: readonly string[] | 'all';
+  /**
+   * The tool that goes first on a turn bound to the route: every other tool is
+   * refused until it has run, and the code runs it when the turn ends without it.
+   */
+  first?: string;
+  /** How the front model is told what the code enforces. */
+  rule: string;
+}
 
 /**
- * The ways Gwen can handle a message. Each route is defined once: `criteria`
- * is what Jev judges against, `hint` is what the front model is told when Jev
- * picks it. Adding a route means adding one entry here.
+ * The ways Gwen can handle a message. Each route is defined once: what Jev
+ * judges, what the model is told, and what the code enforces. Adding a route
+ * means adding one entry here.
  */
 export const ROUTES = {
   direct: {
     criteria:
       'Answer now in one reply: conversation, a question answerable from memory or general knowledge, a request to remember something, a fact one quick web lookup settles, or a task a few commands on her own Linux machine settle.',
     hint: 'answer directly in this reply.',
+    refuses: ['start_research'],
+    rule: 'start_research is refused on this turn.',
   },
   research: {
     criteria:
       'Needs background research: comparing options, surveying a topic, anything that needs several sources read and synthesised, or work the user explicitly asks to be researched or looked into in depth.',
     hint: 'background research. Call start_research with a self-contained question, then tell the user in one line that it is running.',
+    first: 'start_research',
+    rule: 'every other tool is refused until start_research has run, and the code starts the research itself if this turn ends without it.',
   },
   clarify: {
     criteria:
       "Too ambiguous to act on: the message could mean materially different things and guessing would waste the user's time.",
     hint: 'ambiguous. Ask one short clarifying question instead of guessing.',
+    refuses: 'all',
+    rule: 'every tool is refused on this turn.',
   },
-} as const;
+} as const satisfies Record<string, RouteDefinition>;
 
 export type Route = keyof typeof ROUTES;
 
@@ -41,6 +68,8 @@ const MIN_CONFIDENCE = 0.6;
 export interface Routing {
   /** The route to act on: Jev's pick when it was confident enough, else null. */
   route: Route | null;
+  /** Whether the code enforces the route: Jev's confidence reached `bindConfidence`. */
+  bound: boolean;
   /** Jev's pick whatever its confidence, kept for the turn log. */
   picked: Route | null;
   confidence: number;
@@ -87,11 +116,36 @@ export async function routeMessage(
     });
     const { choice, probabilities, confidence: stated } = answers.route;
     const confidence = probabilities?.[choice] ?? stated ?? 0;
-    return { route: confidence >= MIN_CONFIDENCE ? choice : null, picked: choice, confidence, ms: Date.now() - started };
+    const route = confidence >= MIN_CONFIDENCE ? choice : null;
+    return { route, bound: route !== null && confidence >= cfg.bindConfidence, picked: choice, confidence, ms: Date.now() - started };
   } catch (e) {
     log.warn('jev unavailable', { error: errText(e) });
-    return { route: null, picked: null, confidence: 0, ms: Date.now() - started, error: errText(e) };
+    return { route: null, bound: false, picked: null, confidence: 0, ms: Date.now() - started, error: errText(e) };
   }
+}
+
+/** The definition a turn is bound to, or null when the routing is advice or absent. */
+function binding(routing: Routing): RouteDefinition | null {
+  return routing.route && routing.bound ? ROUTES[routing.route] : null;
+}
+
+/**
+ * Why `tool` may not run on this turn, as the front model is told, or null
+ * when it may. `ran` is the tools that have run on the turn so far. Only a
+ * bound route refuses anything.
+ */
+export function refusal(routing: Routing, tool: string, ran: ReadonlySet<string> = new Set()): string | null {
+  const bound = binding(routing);
+  if (!bound) return null;
+  const aheadOfFirst = bound.first !== undefined && tool !== bound.first && !ran.has(bound.first);
+  const ruledOut = bound.refuses === 'all' || bound.refuses?.includes(tool);
+  if (!aheadOfFirst && !ruledOut) return null;
+  return `Not run. Jev routed this message as ${routing.route} and the code enforces it: ${bound.rule} Handle the message as routed: ${bound.hint}`;
+}
+
+/** The tool that goes first on a turn bound to its route, or null. */
+export function firstTool(routing: Routing): string | null {
+  return binding(routing)?.first ?? null;
 }
 
 /** At or above this probability two next steps count as the same unsolved problem. */

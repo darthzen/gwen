@@ -26,6 +26,50 @@ a background job and its report arrives later as a message of its own.
 | `src/config.ts` | Every setting, its environment variable and default |
 | `persona/README.txt` | Where the system prompt lives (outside this repo) and how to edit it |
 
+## Routing: Jev decides, the code enforces
+
+Every message from a person is routed by Jev before the front model sees it.
+The routes are defined once, in `ROUTES` in `src/jev.ts`: what Jev judges, what
+the front model is told, and what the code enforces.
+
+| Jev's confidence in its pick | What happens |
+|---|---|
+| Below 0.6 | No route. The context block says so and the front model decides |
+| 0.6 up to `GWEN_JEV_BIND_CONFIDENCE` (default 0.75) | Advice: the route is one line in the context block, as before 0.18.0 |
+| At or above `GWEN_JEV_BIND_CONFIDENCE` | Binding: the line also says what is enforced, and the code enforces it |
+
+What a binding route enforces:
+
+| Route | Enforced |
+|---|---|
+| `direct` | `start_research` is refused |
+| `research` | Every other tool is refused until `start_research` has run. A turn that ends without it has the research started by the code, with the message as the question and the recent conversation as its context, and the model is asked for a one-line notice in place of its reply (`routeForced` in the turn log) |
+| `clarify` | Every tool is refused, so the turn can only end in text |
+
+A refused call never runs. The model gets the refusal as the tool's result
+(`Not run. Jev routed this message as …`) and carries on. Refusals are made in
+a `PreToolUse` hook and nothing is asked of the request itself, for two
+reasons: the tools stay in the request, so the prompt prefix the provider has
+cached does not change with the route; and llama-server (b12973) answers
+HTTP 400 to the form the Responses API gives a forced tool choice, so a forced
+`start_research` would fail every bound research turn on the `local` profile.
+
+Research the code starts itself is not filed in the library: only the model
+sets `libraryTopic`.
+
+Only a message from a person is routed. Research results, scheduled tasks and
+automatic resumes run unrouted. A Jev outage binds nothing.
+
+Set `GWEN_JEV_BIND_CONFIDENCE` above 1 to turn enforcement off and keep every
+route as advice. The default of 0.75 is a starting point, not a measured
+value: the one recorded misroute (2026-11-22, a plain factual question called
+`clarify`) had a confidence of 0.68.
+
+Turn log fields: `route`, `jevPicked`, `jevConfidence`, `routeBound` (the route
+was binding), `routeRefused` (the tools the code refused on the turn),
+`routeForced` and `routeForcedJob` (the first step the code took itself, and
+the research job it started).
+
 ## Run it locally
 
 ```sh

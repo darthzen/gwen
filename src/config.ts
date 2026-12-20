@@ -78,6 +78,11 @@ export interface ResearchConfig extends ModelConfig {
 export interface JevConfig {
   model: string;
   timeoutMs: number;
+  /**
+   * At or above this probability Jev's route is enforced by the code; below
+   * it the route is advice to the front model. Above 1 nothing is enforced.
+   */
+  bindConfidence: number;
 }
 
 export interface MemoryConfig {
@@ -323,6 +328,7 @@ export function loadConfig(): Config {
     jev: {
       model: text('GWEN_JEV_MODEL', 'typesafe/jev-1.14'),
       timeoutMs: number('GWEN_JEV_TIMEOUT_MS', 2500),
+      bindConfidence: number('GWEN_JEV_BIND_CONFIDENCE', 0.75),
     },
     memory: {
       url: text('HINDSIGHT_URL', 'https://api.hindsight.vectorize.io'),
